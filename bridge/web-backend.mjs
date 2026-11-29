@@ -138,13 +138,15 @@ export async function makeWebBackend(cfg, log = console.log) {
         const to = [...e.querySelectorAll('.g2[email], .hb span[email]')].map((x) => x.getAttribute('email'));
         const dt = e.querySelector('.g3');
         return { id: (e.closest('[data-legacy-message-id]') || e).getAttribute('data-legacy-message-id') || (e.getAttribute('data-message-id') || ''), name: from ? (from.getAttribute('name') || from.innerText) : '', email: from ? from.getAttribute('email') : '',
-          to, date: dt ? (dt.getAttribute('title') || dt.innerText) : '', text: body ? body.innerText : '', html: body ? body.innerHTML : '' };
+          to, date: dt ? (dt.getAttribute('title') || dt.innerText) : '', text: body ? body.innerText : '', html: body ? body.innerHTML : '',
+          atts: [...e.querySelectorAll('[download_url]')].map((a) => { const du = a.getAttribute('download_url') || ''; const i1 = du.indexOf(':'), i2 = du.indexOf(':', i1 + 1); return { mime: du.slice(0, i1), name: du.slice(i1 + 1, i2), url: du.slice(i2 + 1), sizeText: ((a.querySelector('.SaH, .aYp, .aQ3') || {}).innerText || '').trim() }; }).filter((x) => x.url && x.name) };
       });
       return { subject, msgs };
     });
     lap('evaluated');
     return { subject: data.subject, msgs: data.msgs, me };
   }
+  const sizeOf = (t) => { const m = String(t || '').match(/([\d.,]+)\s*([KMG]?)B?/i); if (!m) return 0; const n = parseFloat(m[1].replace(',', '.')) || 0; return Math.round(n * ({ K: 1024, M: 1048576, G: 1073741824 }[m[2].toUpperCase()] || 1)); };
   async function accountEmail() {
     if (accountEmail.v) return accountEmail.v;
     const label = await page.locator('a[aria-label*="Google Account"], [aria-label*="Google Account:"]').first().getAttribute('aria-label').catch(() => '');
@@ -220,6 +222,21 @@ export async function makeWebBackend(cfg, log = console.log) {
     }
     await page.keyboard.press('Escape').catch(() => {});
     throw new Error('Timeout: Gmail did not confirm the send');
+  }
+  async function attachFiles(files) {
+    if (!files || !files.length) return;
+    at('attach');
+    const input = page.locator('input[type="file"]').last();
+    await input.setInputFiles(files.map((f) => f.path), { timeout: 30000 });
+    const t0 = Date.now(), total = files.reduce((n, f) => n + f.size, 0);
+    const stems = files.map((f) => f.name.replace(/\.[^.]*$/, '').slice(0, 10));
+    for (;;) { // the attachment chips show up as soon as the upload starts...
+      const text = await page.locator('body').innerText().catch(() => '');
+      if (stems.every((x) => text.includes(x))) break;
+      if (Date.now() - t0 > 60000) throw new Error('Gmail did not accept the attachment');
+      await sleep(400);
+    }
+    await sleep(2000 + Math.round(total / 500000) * 1000); // ...so give the upload itself time to finish (about 0.5 MB/s, a safe pace)
   }
   async function pressSend(dlg) { await pressSendAndConfirm(dlg.locator('div[role="button"][aria-label^="Send"]').first()); }
   // ---- people search: Gmail's own recipient suggestions (includes the school directory), on a second tab so mail work is never blocked
@@ -309,7 +326,7 @@ export async function makeWebBackend(cfg, log = console.log) {
       const base = rows.get(id) || {};
       const msgs = t.msgs.map((m, i) => ({
         id: m.id || `${id}-${i}`, from: m.email ? `${m.name} <${m.email}>` : m.name, to: (m.to || []).join(', '), cc: '', subject: t.subject, date: Date.parse((m.date || '').replace(/ | /g, ' ')) || base.date || 0,
-        msgid: '', refs: '', unread: false, labels: (t.me && m.email && m.email.toLowerCase() === t.me) ? ['SENT'] : ['INBOX'], text: (m.text || '').slice(0, 60000), html: '', atts: [], snippet: (m.text || '').replace(/\s+/g, ' ').slice(0, 100),
+        msgid: '', refs: '', unread: false, labels: (t.me && m.email && m.email.toLowerCase() === t.me) ? ['SENT'] : ['INBOX'], text: (m.text || '').slice(0, 60000), html: '', atts: (m.atts || []).slice(0, 12).map((a) => ({ name: a.name, mime: a.mime, url: a.url, size: sizeOf(a.sizeText) })), snippet: (m.text || '').replace(/\s+/g, ' ').slice(0, 100),
       }));
       const last = msgs[msgs.length - 1];
       const summary = { ...base, id, h: base.h || String(last.date), subject: t.subject || base.subject || '(no subject)', n: msgs.length, date: last.date || base.date || Date.now(), snippet: base.snippet || last.snippet, from: base.from || last.from, unread: !!base.unread, flags: base.flags || ['inbox'], att: !!base.att };
@@ -319,6 +336,8 @@ export async function makeWebBackend(cfg, log = console.log) {
     summaryOf: (id) => rows.get(id),
     mark: (id, read) => run(async () => { if (read) return; await listAction(id, 'Mark as unread'); }),
     archive: (id) => run(() => listAction(id, 'Archive')),
+    spam: (id) => run(() => listAction(id, 'Report spam')),
+    download: (url) => run(async () => { const r = await ctx.request.get(url, { timeout: 90000, maxRedirects: 8 }); if (!r.ok()) throw new Error('Gmail answered ' + r.status() + ' for the attachment'); return Buffer.from(await r.body()); }),
     trash: (id) => run(() => listAction(id, 'Delete')),
     star: (id, on) => run(async () => {
       const row = await rowFor(id);
@@ -335,10 +354,12 @@ export async function makeWebBackend(cfg, log = console.log) {
         await box.waitFor();
         await box.click();
         await box.fill(ownPart(op.body));
+        await attachFiles(op.files);
         await pressSendAndConfirm(page.locator('div[role="button"][aria-label^="Send"]:visible').last());
         return { via: 'reply' };
       }
       const dlg = await compose(op);
+      await attachFiles(op.files);
       await pressSend(dlg);
       return { via: 'compose' };
     }),

@@ -131,3 +131,36 @@ export async function appendOps(cfg, ops, handled = []) {
   }
   throw new Error('iCloud is busy — it will be sent again shortly');
 }
+
+// ---- attachments: a file travels as base64 text cut into sealed chunks, records pl-b-<key>-<i> (~300 KB of file each)
+export const BLOB_CHUNK = 400000; // base64 characters per record
+export async function putBlob(cfg, key, b64, onProgress) {
+  const parts = Math.max(1, Math.ceil(b64.length / BLOB_CHUNK));
+  const ver = Date.now();
+  for (let i = 0; i < parts; i += 2) {
+    const ops = [];
+    for (let j = i; j < Math.min(parts, i + 2); j++) {
+      ops.push({ operationType: 'forceReplace', record: { recordType: TYPE, recordName: `pl-b-${key}-${j}`, fields: { json: { value: seal(cfg.k, { d: b64.slice(j * BLOB_CHUNK, (j + 1) * BLOB_CHUNK) }) }, updatedAt: { value: ver, type: 'INT64' } } } });
+    }
+    const out = await modify(cfg, ops, 90000);
+    const bad = out.find((r) => r.serverErrorCode);
+    if (bad) throw new Error(bad.reason || bad.serverErrorCode);
+    if (onProgress) onProgress(Math.min(parts, i + 2), parts);
+  }
+  return { parts };
+}
+export async function getBlob(cfg, key, parts, onProgress) {
+  const pieces = [];
+  for (let i = 0; i < parts; i += 2) {
+    const names = []; for (let j = i; j < Math.min(parts, i + 2); j++) names.push(`pl-b-${key}-${j}`);
+    const recs = await lookup(cfg, names, 60000);
+    for (const n of names) {
+      const r = recs.find((x) => x.recordName === n);
+      const o = jsonOf(cfg, r);
+      if (!o || typeof o.d !== 'string') throw new Error('The file is not in iCloud (yet)');
+      pieces.push(o.d);
+    }
+    if (onProgress) onProgress(Math.min(parts, i + 2), parts);
+  }
+  return pieces.join('');
+}

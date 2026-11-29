@@ -8,7 +8,7 @@ import * as Updates from 'expo-updates';
 import * as Notifications from 'expo-notifications';
 import { AppState } from 'react-native';
 import { MailProvider, useMail } from './src/store';
-import { AccountSheet, Banner, Compose, Conversation, Drawer, SendBanner, SettingsSheet, ThreadList } from './src/views';
+import { AccountSheet, Banner, Compose, Conversation, Drawer, SendBanner, SettingsSheet, ThreadList, UndoBar } from './src/views';
 import { T, WIDE, LISTW, hair } from './src/theme';
 
 // Swipe in from the left edge: opens the menu (back to the list when a conversation is open on a phone).
@@ -64,6 +64,7 @@ function Shell() {
       <Drawer open={drawer} onClose={() => setDrawer(false)} box={box} setBox={pickBox} onSettings={() => setSettings(true)} />
       <SettingsSheet open={settings} onClose={() => setSettings(false)} />
       <AccountSheet open={account} onClose={() => setAccount(false)} />
+      <UndoBar />
       <SendBanner />
       {draft && <Compose key={JSON.stringify(draft).length + (draft.threadId || '')} draft={draft} onClose={() => setDraft(null)} />}
     </View>

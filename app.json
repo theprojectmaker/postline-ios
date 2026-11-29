@@ -17,7 +17,8 @@
           "remote-notification"
         ],
         "UIStatusBarHidden": true,
-        "UIViewControllerBasedStatusBarAppearance": false
+        "UIViewControllerBasedStatusBarAppearance": false,
+        "NSPhotoLibraryUsageDescription": "Postline needs your photos so you can attach them to an email."
       }
     },
     "web": {

@@ -5,7 +5,8 @@ import * as Notifications from 'expo-notifications';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Haptics from 'expo-haptics';
 import { SEED } from './seed';
-import { appendOps, readList, readState, readThread, readSearch, readGlobal, canUse } from './cloudcore';
+import * as FS from 'expo-file-system/legacy';
+import { appendOps, readList, readState, readThread, readSearch, readGlobal, canUse, putBlob, getBlob } from './cloudcore';
 import { uid } from './util';
 import * as demo from './demo';
 
@@ -89,7 +90,7 @@ export function MailProvider({ children }) {
         setStatus(st); jset(K.status, st);
         if (st.ver && st.ver !== c.ver) {
           const { items, ver } = await readList(c.cfg, 'pl-list', st.parts);
-          c.ver = ver; setList(items); jset(K.list, items); jset(K.ver, ver); setOver({});
+          c.ver = ver; setList(items); jset(K.list, items); jset(K.ver, ver); setOver((o) => Object.fromEntries(Object.entries(o).filter(([, v]) => v.gone && Date.now() - (v.goneAt || 0) < 180000)));
         }
         if (st.cver && st.cver !== c.cver) { // the people directory changed
           try { const { items, ver } = await readList(c.cfg, 'pl-contacts', st.cparts); c.cver = ver; setContacts(items); jset(K.contacts, { ver, items }); } catch { /* try next round */ }
@@ -140,16 +141,63 @@ export function MailProvider({ children }) {
     return full.id;
   }, [refresh, flush]);
 
+  // archive/delete wait 5 s so "Undo" is real: the row disappears at once, the request is only sent when the time is up
+  const [undo, setUndo] = useState(null);
+  const timers = useRef({});
+  const undoRef = useRef(null); undoRef.current = undo;
+  const defer = useCallback((op, label, id) => {
+    setOver((o) => ({ ...o, [id]: { ...(o[id] || {}), gone: op.t === 'trash' ? 'trash' : 'archive', goneAt: Date.now() } }));
+    const key = uid();
+    timers.current[key] = setTimeout(() => { delete timers.current[key]; setUndo((u) => (u && u.key === key ? null : u)); enqueue(op); }, 5000);
+    setUndo({ key, label, id });
+  }, [enqueue]);
+  const undoLast = useCallback(() => {
+    const u = undoRef.current; if (!u) return;
+    clearTimeout(timers.current[u.key]); delete timers.current[u.key];
+    setOver((o) => { const n = { ...o }; const c = { ...(n[u.id] || {}) }; delete c.gone; delete c.goneAt; n[u.id] = c; return n; });
+    setUndo(null);
+  }, []);
+  const uploadSend = useCallback(async (id, op, files) => { // the attachments go to iCloud first, then the send request that names them
+    try {
+      const att = [];
+      for (let i = 0; i < files.length; i++) {
+        const b64 = await FS.readAsStringAsync(files[i].uri, { encoding: 'base64' });
+        const { parts } = await putBlob(R.current.cfg, id + '-' + i, b64);
+        att.push({ key: id + '-' + i, name: files[i].name, mime: files[i].mime, size: files[i].size || 0, parts });
+      }
+      enqueue({ id, t: 'send', ...op, att });
+      setSends((c) => c.map((x) => (x.id === id ? { ...x, uploading: false } : x)));
+    } catch (e) { setSends((c) => c.map((x) => (x.id === id ? { ...x, status: 'failed', err: 'Could not upload the attachment: ' + String(e.message || e).slice(0, 80) } : x))); }
+  }, [enqueue]);
+  const openAttachment = useCallback(async (a, onStatus = () => {}) => {
+    if (demo.isDemo()) throw new Error('Attachments are not available in the preview');
+    const id = enqueue({ t: 'att', url: a.url, name: a.name, mime: a.mime });
+    onStatus('Fetching from Gmail…');
+    let h = null;
+    for (let i = 0; i < 160 && !h; i++) { await sleep(600); h = R.current.handled[id]; }
+    if (!h) throw new Error('No answer from the server');
+    if (!h.ok) throw new Error(h.err || 'Could not get the attachment');
+    onStatus('Downloading…');
+    const b64 = await getBlob(R.current.cfg, id, h.parts, (n, m) => onStatus('Downloading ' + n + '/' + m + '…'));
+    const safe = String(h.name || a.name || 'attachment').replace(/[^\w.\- ]+/g, '_');
+    const uri = FS.cacheDirectory + Date.now() + '-' + safe;
+    await FS.writeAsStringAsync(uri, b64, { encoding: 'base64' });
+    return { uri, mime: h.mime || a.mime || '', name: safe };
+  }, [enqueue]);
+
   const act = useMemo(() => ({
     markRead: (id, read) => enqueue({ t: 'mark', th: id, read }, { id, patch: { unread: !read } }),
-    archive: (id) => enqueue({ t: 'archive', th: id }, { id, patch: { gone: 'archive' } }),
-    trash: (id) => enqueue({ t: 'trash', th: id }, { id, patch: { gone: 'trash' } }),
+    archive: (id) => defer({ t: 'archive', th: id }, 'Conversation archived', id),
+    trash: (id) => defer({ t: 'trash', th: id }, 'Moved to Trash', id),
+    archiveNow: (id) => enqueue({ t: 'archive', th: id }, { id, patch: { gone: 'archive', goneAt: Date.now() } }),
+    trashNow: (id) => enqueue({ t: 'trash', th: id }, { id, patch: { gone: 'trash', goneAt: Date.now() } }),
+    spam: (id) => enqueue({ t: 'spam', th: id }, { id, patch: { gone: 'archive', goneAt: Date.now() } }),
     star: (id, on) => enqueue({ t: 'star', th: id, on }, { id, patch: { star: on } }),
-    send: (m) => { const id = enqueue({ t: 'send', ...m }); setSends((c) => [...c, { id, to: m.to || m.bcc, subject: m.subject, body: m.body, status: 'sending' }]); if (demo.isDemo()) setTimeout(() => setSends((c) => c.map((x) => (x.id === id ? { ...x, status: 'sent' } : x))), 3500); return id; },
+    send: (m) => { const { files = [], ...rest } = m; let id; if (files.length && !demo.isDemo()) { id = uid(); uploadSend(id, rest, files); } else id = enqueue({ t: 'send', ...rest }); setSends((c) => [...c, { id, to: m.to || m.bcc, subject: m.subject, body: m.body, status: 'sending', uploading: files.length > 0 && !demo.isDemo() }]); if (demo.isDemo()) setTimeout(() => setSends((c) => c.map((x) => (x.id === id ? { ...x, status: 'sent' } : x))), 3500); return id; },
     syncNow: () => enqueue({ t: 'refresh' }),
     diag: (msg) => { if (!demo.isDemo()) enqueue({ t: 'diag', msg: String(msg).slice(0, 160) }); }, // lets the server log what this phone is doing (troubleshooting)
     pushTest: () => enqueue({ t: 'pushtest' }),
-  }), [enqueue]);
+  }), [enqueue, defer, uploadSend]);
 
   // ---- conversations: cache first, then iCloud; when the bridge has not written it yet, ask for it and wait
   const loadThread = useCallback(async (id, { signal } = {}) => {
@@ -230,6 +278,7 @@ export function MailProvider({ children }) {
   const online = demo.isDemo() || !!(status && ago(status.ts) < 150000);
   const value = { contacts, suggestRemote, sends, clearSend: (id) => setSends((c) => c.filter((s) => s.id !== id)), cfg: cfg || (demo.isDemo() ? { demo: 1 } : null), list: visible, status, net, online, pending, failed, dismissFailed: (id) => setFailed((c) => c.filter((f) => f.op.id !== id)),
     retryFailed: (f) => { setFailed((c) => c.filter((x) => x.op.id !== f.op.id)); { const { id, ts, ...rest } = f.op; enqueue(rest); }; },
+    undo, undoLast, openAttachment,
     refresh, act, loadThread, search, bump: () => bump((x) => x + 1) };
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

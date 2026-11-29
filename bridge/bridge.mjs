@@ -4,6 +4,7 @@
 // Usage: node bridge/bridge.mjs [--once]      (--once: one sync + one request pass, then exit)
 import fs from 'node:fs';
 import os from 'node:os';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import { loadConfig, STATE_FILE, here } from './config.mjs';
 import { makeCk, PART } from './ck.mjs';
@@ -144,6 +145,46 @@ async function notifyNew() {
   if (out.length) await sendPush(out.slice(0, 6)).catch((e) => log('push failed', e.message));
 }
 
+// ---- attachments: files cross iCloud as sealed chunks (pl-b-<key>-<i>); the PC/server writes the ones the app asked for and
+// reads the ones the app uploaded. Chunks are deleted again after a few hours.
+const BLOB_CHUNK = 400000;
+const blobsMade = (S.blobs ||= []);
+async function writeBlob(key, buf) {
+  const b64 = buf.toString('base64'), parts = Math.max(1, Math.ceil(b64.length / BLOB_CHUNK)), ver = Date.now();
+  for (let i = 0; i < parts; i += 4) await ck.save(Array.from({ length: Math.min(4, parts - i) }, (_, k) => ({ name: `pl-b-${key}-${i + k}`, json: ck.pack({ d: b64.slice((i + k) * BLOB_CHUNK, (i + k + 1) * BLOB_CHUNK) }), ver })));
+  blobsMade.push({ key, parts, ts: Date.now() }); save();
+  return parts;
+}
+async function readBlob(key, parts) {
+  const out = [];
+  for (let i = 0; i < parts; i += 4) {
+    const names = Array.from({ length: Math.min(4, parts - i) }, (_, k) => `pl-b-${key}-${i + k}`);
+    const recs = await ck.lookup(names);
+    for (const n of names) { const o = ck.jsonOf(recs.find((r) => r.recordName === n)); if (!o || typeof o.d !== 'string') throw new Error('Attachment data is not in iCloud'); out.push(o.d); }
+  }
+  return Buffer.from(out.join(''), 'base64');
+}
+async function purgeBlobs() {
+  const old = blobsMade.filter((b) => Date.now() - b.ts > 6 * 3600000);
+  if (!old.length) return;
+  for (const b of old) {
+    try { for (let i = 0; i < b.parts; i += 10) await ck.call('records/modify', { operations: Array.from({ length: Math.min(10, b.parts - i) }, (_, k) => ({ operationType: 'forceDelete', record: { recordName: `pl-b-${b.key}-${i + k}` } })) }); } catch { /* try again later */ }
+  }
+  S.blobs = blobsMade.filter((b) => Date.now() - b.ts <= 6 * 3600000); blobsMade.length = 0; blobsMade.push(...S.blobs); save();
+}
+if (!ONCE) setInterval(() => { purgeBlobs().catch(() => {}); }, 30 * 60000);
+const safeName = (n) => String(n || 'file').replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '_').slice(0, 120) || 'file';
+async function stageFiles(op) { // the app's uploaded attachments -> temp files Gmail can attach
+  const dir = path.join(os.tmpdir(), 'platt-' + crypto.randomBytes(5).toString('hex')); fs.mkdirSync(dir, { recursive: true });
+  const files = [];
+  for (const a of op.att.slice(0, 6)) {
+    const buf = await readBlob(a.key, a.parts);
+    const p = path.join(dir, safeName(a.name)); fs.writeFileSync(p, buf);
+    files.push({ path: p, name: safeName(a.name), size: buf.length });
+  }
+  return { dir, files };
+}
+
 async function execute(op) {
   switch (op.t) {
     case 'pushreg': { // the iPad cannot reach Expo itself on the school Wi-Fi: make the registration here on its behalf
@@ -175,8 +216,21 @@ async function execute(op) {
     }
     case 'send': {
       if (!String(op.to || '').trim() && !String(op.bcc || '').trim()) throw new Error('No recipient');
-      return { res: await mail.send(op), mail: true };
+      if (!(op.att && op.att.length)) return { res: await mail.send(op), mail: true };
+      const staged = await stageFiles(op);
+      try { return { res: await mail.send({ ...op, files: staged.files }), mail: true }; }
+      finally { try { fs.rmSync(staged.dir, { recursive: true, force: true }); } catch { /* ignore */ } }
     }
+    case 'att': { // the app wants to open an attachment: download it from Gmail and hand it over in chunks
+      if (!mail.download) throw new Error('This backend cannot download attachments');
+      const url = String(op.url || '');
+      if (!/^https:\/\/mail\.google\.com\/mail\//.test(url)) throw new Error('Not a Gmail attachment link');
+      const buf = await mail.download(url);
+      if (buf.length > 12 * 1024 * 1024) throw new Error('Attachment is larger than 12 MB');
+      const parts = await writeBlob(op.id, buf);
+      return { res: { parts, size: buf.length, name: safeName(op.name), mime: String(op.mime || '').slice(0, 80) } };
+    }
+    case 'spam': if (!mail.spam) throw new Error('Not supported'); await mail.spam(op.th); return { mail: true };
     case 'mark': await mail.mark(op.th, !!op.read); return { mail: true };
     case 'archive': await mail.archive(op.th); return { mail: true };
     case 'trash': await mail.trash(op.th); return { mail: true };

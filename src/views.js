@@ -5,6 +5,10 @@ import { MaterialIcons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { WebView } from 'react-native-webview';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
+import * as DocumentPicker from 'expo-document-picker';
+import * as ImagePicker from 'expo-image-picker';
+import * as Sharing from 'expo-sharing';
+import * as FS from 'expo-file-system/legacy';
 import { T, hair, avatarColor, UI_REV } from './theme';
 import { fullDate, fwdPrefix, initial, lastToken, listDate, looksEmail, matchContacts, parseAddr, quoteFor, replaceLastToken, rePrefix, senderName, validEmails } from './util';
 import { useMail } from './store';
@@ -42,7 +46,7 @@ export function Banner() {
   else if (!net.ok && net.at) rows.push({ k: 'net', c: T.amber, t: 'Can’t reach iCloud right now. Showing saved mail.' });
   else if (status && !online) rows.push({ k: 'pc', c: T.amber, t: 'The Postline server is offline. New mail is paused; anything you send will go out when it’s back.' });
   else if (!status && net.at && net.ok) rows.push({ k: 'wait', c: T.amber, t: 'Waiting for the Postline server to publish your mail.' });
-  failed.filter((f) => Date.now() - (f.op.ts || 0) < 1800000).forEach((f) => rows.push({ k: f.op.id, c: T.red, t: `${f.op.t === 'send' ? 'Message to ' + (f.op.to || '').slice(0, 30) : 'A change'} failed: ${f.err}`, f }));
+  failed.filter((f) => Date.now() - (f.op.ts || 0) < 1800000).forEach((f) => rows.push({ k: f.op.id, c: T.red, t: `${f.op.t === 'send' ? 'Message to ' + (f.op.to || '').slice(0, 30) : f.op.t === 'att' ? 'Opening the attachment' : 'A change'} failed: ${f.err}`, f }));
   if (!rows.length) return null;
   return (
     <View style={{ paddingTop: ins.top, backgroundColor: T.bg }}>
@@ -234,21 +238,22 @@ function SwipeRow({ onArchive, bg, children }) {
   );
 }
 
-function Row({ t, selected, onOpen }) {
+function Row({ t, selected, onOpen, selecting, picked, onPick }) {
   const { act } = useMail();
   const star = (t.flags || []).includes('star');
   const sentBox = (t.flags || []).includes('sent') && !(t.flags || []).includes('inbox');
   const u = !!t.unread;
   const stub = String(t.id).startsWith('local-'); // a message Gmail just confirmed; the real copy replaces it in a moment
   return (
-    <SwipeRow bg={selected ? T.tintSoft : u ? T.bg : T.read} onArchive={() => { if (!stub) act.archive(t.id); }}>
-    <Pressable onPress={press(() => { if (!stub) onOpen(t.id); })} style={({ pressed }) => [st.row, { backgroundColor: selected ? T.tintSoft : u ? T.bg : T.read }, pressed && !selected && { backgroundColor: '#E8EDF5' }]}>
-      <Avatar who={t.from} />
+    <SwipeRow bg={picked || selected ? T.tintSoft : u ? T.bg : T.read} onArchive={() => { if (!stub && !selecting) act.archive(t.id); }}>
+    <Pressable onPress={press(() => { if (stub) return; if (selecting) onPick(t.id); else onOpen(t.id); })} onLongPress={() => { if (!stub) { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {}); onPick(t.id); } }} delayLongPress={350} style={({ pressed }) => [st.row, { backgroundColor: picked ? T.tintSoft : selected ? T.tintSoft : u ? T.bg : T.read }, pressed && !selected && !picked && { backgroundColor: '#E8EDF5' }]}>
+      {picked ? <View style={{ width: 40, height: 40, borderRadius: 20, backgroundColor: T.tint, alignItems: 'center', justifyContent: 'center' }}><Icon name="check" size={22} color="#fff" /></View> : <Avatar who={t.from} />}
       <View style={{ flex: 1, marginLeft: 14 }}>
         <View style={{ flexDirection: 'row', alignItems: 'baseline' }}>
           <Text numberOfLines={1} style={[st.from, u ? { fontWeight: '700', color: T.ink } : { color: T.sub }]}>{sentBox ? 'To: ' : ''}{senderName(t.from)}</Text>
           {t.n > 1 && <Text style={st.cnt}> {t.n}</Text>}
           <View style={{ flex: 1 }} />
+          {t.att ? <Icon name="attach-file" size={15} color={T.faint} style={{ marginRight: 2 }} /> : null}
           <Text style={[st.when, u && { color: T.ink, fontWeight: '700' }]}>{listDate(t.date)}</Text>
         </View>
         <View style={{ flexDirection: 'row', alignItems: 'flex-start' }}>
@@ -273,14 +278,23 @@ export function ThreadList({ box, openId, onOpen, onMenu, onAvatar, onCompose, w
   const ins = useSafeAreaInsets();
   const def = BOXES.find((b) => b.key === box) || BOXES[0];
   const [q, setQ] = useState('');
+  const [filt, setFilt] = useState(null);   // 'unread' | 'att' | 'star' | null
+  const [sel, setSel] = useState([]);       // ids picked with a long press
   const [remote, setRemote] = useState(null); // {q, items|null(loading)|err}
   const abort = useRef(null);
   const items = useMemo(() => {
-    const base = list.filter(def.test);
+    let base = list.filter(def.test);
+    if (filt === 'unread') base = base.filter((t) => t.unread);
+    else if (filt === 'att') base = base.filter((t) => t.att);
+    else if (filt === 'star') base = base.filter((t) => (t.flags || []).includes('star'));
     const needle = q.trim().toLowerCase();
     if (!needle) return base;
     return base.filter((t) => `${t.subject} ${t.from} ${t.snippet}`.toLowerCase().includes(needle));
-  }, [list, def, q]);
+  }, [list, def, q, filt]);
+  const { act: A } = useMail();
+  const pick = (id) => setSel((cur) => (cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id]));
+  const bulk = (fn) => { sel.forEach((id) => fn(id)); setSel([]); };
+  const anyUnread = sel.some((id) => (list.find((t) => t.id === id) || {}).unread);
   const runRemote = async () => {
     const s = q.trim(); if (!s) return;
     abort.current && (abort.current.aborted = true);
@@ -295,6 +309,15 @@ export function ThreadList({ box, openId, onOpen, onMenu, onAvatar, onCompose, w
   return (
     <View style={{ flex: 1, backgroundColor: T.bg }}>
       <View style={{ paddingTop: topPad(ins), paddingHorizontal: 12, paddingBottom: 4 }}>
+        {sel.length > 0 ? (
+          <View style={[st.pill, { backgroundColor: T.tintSoft }]}>
+            <IconBtn name="close" onPress={() => setSel([])} label="Cancel selection" />
+            <Text style={{ flex: 1, fontSize: 18, color: T.chipInk, fontWeight: '500', marginLeft: 4 }}>{sel.length} selected</Text>
+            <IconBtn name="archive" onPress={() => bulk((id) => A.archiveNow(id))} label="Archive" />
+            <IconBtn name="delete-outline" onPress={() => bulk((id) => A.trashNow(id))} label="Delete" />
+            <IconBtn name={anyUnread ? 'drafts' : 'mark-email-unread'} onPress={() => bulk((id) => A.markRead(id, anyUnread))} label={anyUnread ? 'Mark as read' : 'Mark as unread'} />
+          </View>
+        ) : (
         <View style={st.pill}>
           <IconBtn name="menu" onPress={onMenu} label="Menu" />
           <TextInput value={q} onChangeText={setQ} placeholder="Search in mail" placeholderTextColor={T.faint} returnKeyType="search" onSubmitEditing={runRemote} style={st.pillInput} autoCorrect={false} autoCapitalize="none" />
@@ -304,6 +327,17 @@ export function ThreadList({ box, openId, onOpen, onMenu, onAvatar, onCompose, w
             </Pressable>
           )}
         </View>
+        )}
+        {sel.length === 0 && (
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginTop: 10 }} contentContainerStyle={{ gap: 8, paddingRight: 8 }}>
+            {[['unread', 'Unread'], ['att', 'Attachments'], ['star', 'Starred']].map(([k, label]) => (
+              <Pressable key={k} onPress={press(() => setFilt(filt === k ? null : k))} style={[st.chipF, filt === k && { backgroundColor: T.tintSoft, borderColor: T.tintSoft }]}>
+                {filt === k && <Icon name="check" size={16} color={T.chipInk} style={{ marginRight: 4 }} />}
+                <Text style={{ fontSize: 14, color: filt === k ? T.chipInk : T.sub }}>{label}</Text>
+              </Pressable>
+            ))}
+          </ScrollView>
+        )}
         {!!q.trim() && (
           <Pressable onPress={runRemote} style={{ paddingVertical: 10, paddingHorizontal: 8 }}>
             <Text style={{ color: T.tint, fontSize: 14 }}>
@@ -315,7 +349,7 @@ export function ThreadList({ box, openId, onOpen, onMenu, onAvatar, onCompose, w
       <Text style={st.boxLabel}>{def.name}</Text>
       <FlatList
         data={data} keyExtractor={(t) => t.id} keyboardDismissMode="on-drag"
-        renderItem={({ item }) => <Row t={item} selected={wide && openId === item.id} onOpen={onOpen} />}
+        extraData={sel} renderItem={({ item }) => <Row t={item} selected={wide && openId === item.id} onOpen={onOpen} selecting={sel.length > 0} picked={sel.includes(item.id)} onPick={pick} />}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={async () => { setRefreshing(true); await refresh(); setRefreshing(false); }} />}
         ListEmptyComponent={<View style={{ padding: 40, alignItems: 'center' }}>
           {!cfg ? <Text style={st.empty}>This build has no iCloud key.</Text>
@@ -337,6 +371,34 @@ function MessageHtml({ html }) {
   const doc = `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{font:15px -apple-system,Helvetica,sans-serif;color:#1f1f1f;margin:0;word-wrap:break-word;overflow-wrap:anywhere}img{max-width:100%;height:auto}table{max-width:100%}a{color:#0b57d0}blockquote{margin:0 0 0 8px;padding-left:10px;border-left:3px solid #e3e3e3;color:#444746}</style></head><body>${html}<script>function s(){window.ReactNativeWebView.postMessage(String(document.documentElement.scrollHeight))}window.onload=s;setTimeout(s,400);setTimeout(s,1500)</script></body></html>`;
   return <WebView originWhitelist={['*']} source={{ html: doc }} scrollEnabled={false} style={{ height: h, backgroundColor: 'transparent' }} onMessage={(e) => { const n = Number(e.nativeEvent.data); if (n > 0) setH(Math.min(n + 4, 6000)); }}
     onShouldStartLoadWithRequest={(r) => r.url === 'about:blank' || r.url.startsWith('data:') || r.url.startsWith('about:')} javaScriptEnabled />;
+}
+
+function AttChip({ a }) {
+  const { openAttachment } = useMail();
+  const [msg, setMsg] = useState('');
+  const [busy, setBusy] = useState(false);
+  const kb = a.size ? (a.size >= 1048576 ? (a.size / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(a.size / 1024)) + ' KB') : '';
+  const go = async () => {
+    if (busy) return;
+    setBusy(true); setMsg('Starting…');
+    try {
+      const r = await openAttachment(a, setMsg);
+      setMsg('');
+      if (await Sharing.isAvailableAsync()) await Sharing.shareAsync(r.uri, { mimeType: r.mime || undefined, dialogTitle: r.name });
+      else Alert.alert('Saved', r.name + ' was downloaded.');
+    } catch (e) { setMsg(String(e.message || e).slice(0, 90)); setTimeout(() => setMsg(''), 6000); }
+    finally { setBusy(false); }
+  };
+  return (
+    <Pressable onPress={press(go)} style={({ pressed }) => [st.attChip, pressed && { backgroundColor: '#E8EDF5' }]}>
+      <Icon name={/^image\//.test(a.mime || '') ? 'image' : /pdf/.test(a.mime || '') ? 'picture-as-pdf' : 'insert-drive-file'} size={22} color={T.sub} />
+      <View style={{ flex: 1 }}>
+        <Text style={{ color: T.ink, fontSize: 14 }} numberOfLines={1}>{a.name}</Text>
+        <Text style={{ color: msg ? T.tint : T.faint, fontSize: 12, marginTop: 1 }} numberOfLines={1}>{msg || kb || 'Tap to open'}</Text>
+      </View>
+      {busy ? <ActivityIndicator size="small" /> : <Icon name="file-download" size={22} color={T.sub} />}
+    </Pressable>
+  );
 }
 
 function Message({ m, open, toggle, me, onReply }) {
@@ -372,10 +434,7 @@ function Message({ m, open, toggle, me, onReply }) {
           {!!m.html && (
             <Pressable onPress={() => setFmt(!fmt)} style={{ marginTop: 10 }}><Text style={{ color: T.tint, fontSize: 13 }}>{fmt ? 'Show plain text' : 'Show formatted message'}</Text></Pressable>
           )}
-          {(m.atts || []).map((a, i) => (
-            <View key={i} style={st.att}><Icon name="attach-file" size={18} color={T.sub} /><Text style={{ flex: 1, color: T.text, fontSize: 14 }} numberOfLines={1}>{a.name}</Text><Text style={{ color: T.faint, fontSize: 12 }}>{Math.max(1, Math.round(a.size / 1024))} KB</Text></View>
-          ))}
-          {(m.atts || []).length > 0 && <Text style={{ color: T.faint, fontSize: 12, marginTop: 4 }}>Attachments can be downloaded from Gmail on a normal network.</Text>}
+          {(m.atts || []).map((a, i) => <AttChip key={i} a={a} />)}
         </View>
       )}
     </View>
@@ -438,6 +497,7 @@ export function Conversation({ id, onBack, onCompose, wide, onGone }) {
   const confirmTrash = () => Alert.alert('Move to Trash?', 'This conversation will be moved to Trash in Gmail.', [{ text: 'Cancel', style: 'cancel' }, { text: 'Move to Trash', style: 'destructive', onPress: () => { act.trash(id); onGone(); } }]);
   const more = () => Alert.alert('', undefined, [
     { text: 'Reply all', onPress: () => replyTo(true) }, { text: 'Forward', onPress: fwd },
+    { text: 'Report spam', style: 'destructive', onPress: () => Alert.alert('Report this conversation as spam?', 'It will be moved to Spam in Gmail.', [{ text: 'Cancel', style: 'cancel' }, { text: 'Report spam', style: 'destructive', onPress: () => { act.spam(id); onGone(); } }]) },
     { text: 'Mark as unread', onPress: () => { act.markRead(id, false); onGone(); } }, { text: 'Cancel', style: 'cancel' },
   ]);
   return (
@@ -468,6 +528,23 @@ export function Conversation({ id, onBack, onCompose, wide, onGone }) {
         )}
       </ScrollView>
     </View>
+  );
+}
+
+// ---------- "Undo" bar after archive / delete (the request is only sent when it times out)
+export function UndoBar() {
+  const { undo, undoLast } = useMail();
+  const ins = useSafeAreaInsets();
+  const a = useRef(new Animated.Value(0)).current;
+  const last = useRef(undo); if (undo) last.current = undo;
+  useEffect(() => { Animated.timing(a, { toValue: undo ? 1 : 0, duration: 180, useNativeDriver: false }).start(); }, [!!undo]); // eslint-disable-line react-hooks/exhaustive-deps
+  const u = undo || last.current;
+  if (!u) return null;
+  return (
+    <Animated.View pointerEvents={undo ? 'auto' : 'none'} style={[st.undo, { bottom: ins.bottom + 84, opacity: a, transform: [{ translateY: a.interpolate({ inputRange: [0, 1], outputRange: [20, 0] }) }] }]}>
+      <Text style={{ color: '#E3E3E3', fontSize: 14, flex: 1 }}>{u.label}</Text>
+      <Pressable onPress={press(undoLast)} hitSlop={10}><Text style={{ color: '#A8C7FA', fontSize: 14, fontWeight: '700' }}>Undo</Text></Pressable>
+    </Animated.View>
   );
 }
 
@@ -517,7 +594,7 @@ export function SendBanner() {
   const who = (first.to || first.bcc || '').split(',')[0].replace(/<.*>/, '').trim();
   const n = cur.active.length;
   const title = cur.phase === 'sending' ? (n > 1 ? `Sending ${n} messages…` : 'Sending…') : cur.phase === 'sent' ? 'Send done' : 'Couldn’t send message';
-  const sub = cur.phase === 'sending' ? (!online ? 'Waiting for the server…' : n === 1 && who ? 'To ' + who : '') : cur.phase === 'failed' ? 'See the notice below to retry' : (who ? 'To ' + who : '');
+  const sub = cur.phase === 'sending' ? (cur.active.some((x) => x.uploading) ? 'Uploading attachment…' : !online ? 'Waiting for the server…' : n === 1 && who ? 'To ' + who : '') : cur.phase === 'failed' ? 'See the notice below to retry' : (who ? 'To ' + who : '');
   return (
     <View pointerEvents="none" style={[st.sbWrap, { top: ins.top + 8 }]}>
       <Animated.View style={[st.sb, cur.phase === 'sent' && { backgroundColor: '#1B5E36' }, { opacity: slide, transform: [{ translateY: slide.interpolate({ inputRange: [0, 1], outputRange: [-90, 0] }) }, { scale: slide.interpolate({ inputRange: [0, 1], outputRange: [0.92, 1] }) }] }]}>
@@ -555,6 +632,22 @@ export function Compose({ draft, onClose }) {
   const [bcc, setBcc] = useState('');
   const bodyRef = useRef(null);
   const [typed, setTyped] = useState(false);
+  const [files, setFiles] = useState([]);
+  const MAX = 8 * 1024 * 1024;
+  const addFiles = async (picked) => {
+    const out = [...files];
+    for (const p of picked) {
+      let size = p.size || 0;
+      if (!size) { try { const i = await FS.getInfoAsync(p.uri); size = i.size || 0; } catch { /* unknown */ } }
+      out.push({ ...p, size });
+    }
+    if (out.length > 6) return Alert.alert('Too many files', 'Attach up to 6 files per message.');
+    if (out.reduce((n, x) => n + (x.size || 0), 0) > MAX) return Alert.alert('Too big', 'Attachments can be up to 8 MB in total.');
+    setFiles(out);
+  };
+  const pickFiles = async () => { try { const r = await DocumentPicker.getDocumentAsync({ multiple: true, copyToCacheDirectory: true }); if (!r.canceled) await addFiles(r.assets.map((a) => ({ uri: a.uri, name: a.name, mime: a.mimeType || 'application/octet-stream', size: a.size || 0 }))); } catch (e) { Alert.alert('Could not open files', String(e.message || e)); } };
+  const pickPhotos = async () => { try { const r = await ImagePicker.launchImageLibraryAsync({ allowsMultipleSelection: true, quality: 0.8, mediaTypes: ['images'] }); if (!r.canceled) await addFiles(r.assets.map((a, i) => ({ uri: a.uri, name: a.fileName || ('photo-' + Date.now() + '-' + i + '.jpg'), mime: a.mimeType || 'image/jpeg', size: a.fileSize || 0 }))); } catch (e) { Alert.alert('Could not open photos', String(e.message || e)); } };
+  const attach = () => Alert.alert('Attach', undefined, [{ text: 'Photos', onPress: pickPhotos }, { text: 'Files', onPress: pickFiles }, { text: 'Cancel', style: 'cancel' }]);
   const field = focus === 'bcc' ? bcc : focus === 'cc' ? cc : to;
   const token = lastToken(field);
   const taken = [...validEmails(to), ...validEmails(cc), ...validEmails(bcc)];
@@ -581,7 +674,7 @@ export function Compose({ draft, onClose }) {
     if (tos.length + ccs.length + bccs.length > 100) return Alert.alert('Too many recipients', 'Send to at most 100 people per message (Gmail limits bulk mail).');
     const bad = [...tos, ...ccs, ...bccs].find((x) => !looksEmail(x));
     if (bad) return Alert.alert('Check the address', `“${bad}” doesn’t look like an email address.`);
-    const go = () => { act.send({ to: tos.join(', '), cc: ccs.join(', '), bcc: bccs.join(', '), subject, body, threadId: draft.threadId, inReplyTo: draft.inReplyTo, references: draft.references }); Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {}); onClose(); };
+    const go = () => { act.send({ to: tos.join(', '), cc: ccs.join(', '), bcc: bccs.join(', '), subject, body, threadId: draft.threadId, inReplyTo: draft.inReplyTo, references: draft.references, files }); Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {}); onClose(); };
     if (!subject.trim() && !draft.threadId) Alert.alert('Send without a subject?', undefined, [{ text: 'Cancel', style: 'cancel' }, { text: 'Send', onPress: go }]); else go();
   };
   const cancel = () => { if (!body.trim() && !to.trim() && !subject.trim()) return onClose(); Alert.alert('Discard this message?', undefined, [{ text: 'Keep editing', style: 'cancel' }, { text: 'Discard', style: 'destructive', onPress: onClose }]); };
@@ -592,6 +685,7 @@ export function Compose({ draft, onClose }) {
         <View style={[st.compBar, { paddingTop: topPad(ins) }]}>
           <IconBtn name="arrow-back" onPress={cancel} label="Close" />
           <View style={{ flex: 1 }} />
+          <IconBtn name="attach-file" onPress={attach} label="Attach" />
           <IconBtn name="send" color={T.tint} onPress={send} label="Send" />
         </View>
         <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: ins.bottom + 40 }}>
@@ -631,6 +725,18 @@ export function Compose({ draft, onClose }) {
             </View>
           )}
           <View style={st.field}><TextInput value={subject} onChangeText={setSubject} placeholder="Subject" placeholderTextColor={T.faint} style={[st.input, { fontSize: 17 }]} /></View>
+          {files.length > 0 && (
+            <View style={{ paddingHorizontal: 16, paddingBottom: 8 }}>
+              {files.map((x, i) => (
+                <View key={i} style={st.attChip}>
+                  <Icon name="attach-file" size={20} color={T.sub} />
+                  <Text style={{ flex: 1, color: T.ink, fontSize: 14 }} numberOfLines={1}>{x.name}</Text>
+                  <Text style={{ color: T.faint, fontSize: 12 }}>{x.size >= 1048576 ? (x.size / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round((x.size || 0) / 1024)) + ' KB'}</Text>
+                  <IconBtn name="close" size={20} onPress={() => setFiles(files.filter((_, j) => j !== i))} label="Remove" />
+                </View>
+              ))}
+            </View>
+          )}
           <TextInput ref={bodyRef} value={body} onChangeText={setBody} multiline autoFocus={!!draft.to} textAlignVertical="top" style={st.compBody} placeholder="Compose email" placeholderTextColor={T.faint} />
         </ScrollView>
       </KeyboardAvoidingView>
@@ -640,6 +746,7 @@ export function Compose({ draft, onClose }) {
 
 const st = StyleSheet.create({
   // send banner
+  undo: { position: 'absolute', left: 16, right: 16, flexDirection: 'row', alignItems: 'center', backgroundColor: T.dark, borderRadius: 12, paddingHorizontal: 16, paddingVertical: 14, zIndex: 40, elevation: 8, shadowColor: '#000', shadowOpacity: 0.25, shadowRadius: 10, shadowOffset: { width: 0, height: 3 } },
   sbWrap: { position: 'absolute', left: 0, right: 0, alignItems: 'center', zIndex: 100 },
   sb: { flexDirection: 'row', alignItems: 'center', minWidth: 240, maxWidth: 420, paddingVertical: 14, paddingLeft: 18, paddingRight: 24, borderRadius: 30, backgroundColor: T.dark, overflow: 'hidden', shadowColor: '#000', shadowOpacity: 0.3, shadowRadius: 18, shadowOffset: { width: 0, height: 6 }, elevation: 10 },
   sbT: { color: '#E3E3E3', fontSize: 15, fontWeight: '600' }, sbS: { color: '#9AA0A6', fontSize: 13, marginTop: 1 },
@@ -660,6 +767,8 @@ const st = StyleSheet.create({
   // list
   pill: { flexDirection: 'row', alignItems: 'center', backgroundColor: T.pill, borderRadius: 28, height: 52, paddingLeft: 4 },
   pillInput: { outlineWidth: 0, outlineStyle: 'none', flex: 1, fontSize: 17, color: T.ink, paddingVertical: 0, marginLeft: 2 },
+  chipF: { flexDirection: 'row', alignItems: 'center', height: 34, paddingHorizontal: 14, borderRadius: 10, borderWidth: 1, borderColor: T.line, backgroundColor: T.bg },
+  attChip: { flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: T.read, borderRadius: 12, paddingHorizontal: 12, paddingVertical: 10, marginTop: 8, borderWidth: hair, borderColor: T.line },
   boxLabel: { fontSize: 12, color: T.sub, fontWeight: '500', paddingHorizontal: 16, paddingTop: 10, paddingBottom: 6 },
   setHead: { fontSize: 13, fontWeight: '700', color: T.tint, paddingHorizontal: 20, paddingTop: 22, paddingBottom: 4 },
   setLine: { height: hair, backgroundColor: T.line, marginTop: 10, marginLeft: 20 },
