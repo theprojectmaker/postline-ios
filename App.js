@@ -18,7 +18,7 @@ function EdgeSwipe({ onSwipe }) {
     onStartShouldSetPanResponder: () => true,
     onPanResponderRelease: (_, g) => { if (g.dx > 36 && Math.abs(g.dx) > Math.abs(g.dy)) cb.current(); },
   }), []);
-  return <View {...pan.panHandlers} style={{ position: 'absolute', left: 0, top: 110, bottom: 0, width: 26, zIndex: 5 }} />;
+  return <View {...pan.panHandlers} style={{ position: 'absolute', left: 0, top: 110, bottom: 0, width: 14, zIndex: 5 }} />;
 }
 
 function Shell() {

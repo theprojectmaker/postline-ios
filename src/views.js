@@ -5,7 +5,7 @@ import { MaterialIcons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { WebView } from 'react-native-webview';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
-import { T, hair, avatarColor } from './theme';
+import { T, hair, avatarColor, UI_REV } from './theme';
 import { fullDate, fwdPrefix, initial, lastToken, listDate, looksEmail, matchContacts, parseAddr, quoteFor, replaceLastToken, rePrefix, senderName, validEmails } from './util';
 import { useMail } from './store';
 
@@ -126,6 +126,7 @@ export function AccountSheet({ open, onClose }) {
           <Pressable onPress={() => { refresh(); onClose(); }} style={({ pressed }) => [st.outBtn, { alignSelf: 'center', marginTop: 16 }, pressed && { backgroundColor: '#0000000F' }]}>
             <Icon name="refresh" size={18} color={T.sub} /><Text style={st.outBtnT}>Refresh now</Text>
           </Pressable>
+          <Text style={{ textAlign: 'center', color: T.faint, fontSize: 12, marginTop: 14 }}>Interface {UI_REV}</Text>
         </Pressable>
       </Pressable>
     </Modal>
@@ -152,10 +153,10 @@ function SwipeRow({ onArchive, children }) {
   }), []); // eslint-disable-line react-hooks/exhaustive-deps
   return (
     <View onLayout={(e) => { w.current = e.nativeEvent.layout.width || 360; }} style={{ overflow: 'hidden' }}>
-      <View style={st.swipeBg}>
+      <Animated.View pointerEvents="none" style={[st.swipeBg, { opacity: x.interpolate({ inputRange: [-6, 0, 6], outputRange: [1, 0, 1], extrapolate: 'clamp' }) }]}>
         <Animated.View style={{ opacity: x.interpolate({ inputRange: [0, 40], outputRange: [0, 1], extrapolate: 'clamp' }) }}><Icon name="archive" size={26} color="#fff" /></Animated.View>
         <Animated.View style={{ opacity: x.interpolate({ inputRange: [-40, 0], outputRange: [1, 0], extrapolate: 'clamp' }) }}><Icon name="archive" size={26} color="#fff" /></Animated.View>
-      </View>
+      </Animated.View>
       <Animated.View {...pan.panHandlers} style={{ transform: [{ translateX: x }] }}>{children}</Animated.View>
     </View>
   );
