@@ -271,16 +271,22 @@ async function processOps() {
   const ops = ((ck.jsonOf(rec) || {}).ops || []).filter((o) => o && o.id && !S.done[o.id]).sort((a, b) => (a.ts || 0) - (b.ts || 0));
   if (!ops.length) return { mail: false, want: [], sent: false };
   let mail = false, sent = false; const want = [];
+  S.inflight ||= {};
   for (const op of ops) {
     let rec2;
+    if (op.t === 'send' && S.inflight[op.id]) { // this send had started when the bridge was stopped: it may or may not have gone out, so do not risk a duplicate
+      delete S.inflight[op.id]; S.done[op.id] = { ok: false, err: 'The server restarted while this was sending. Check your Sent folder before sending it again.', ts: Date.now() }; save();
+      log('op INTERRUPTED (not repeated)', op.t, op.id); await publishState().catch(() => {}); continue;
+    }
+    if (op.t === 'send') { S.inflight[op.id] = Date.now(); save(); }
     try { const r = await execute(op); rec2 = { ok: true, ts: Date.now(), res: r.res }; if (r.mail) mail = true; if (op.t === 'send') sent = true; if (r.want) want.push(...r.want); log('op ok', op.t, op.id); }
     catch (e) {
       const transient = /browser has been closed|context or browser|Target page, context|Timeout|Navigation|net::|crash/i.test(e.message);
       S.tries = S.tries || {}; S.tries[op.id] = (S.tries[op.id] || 0) + 1;
-      if (transient && S.tries[op.id] < 4) { log('op will retry', op.t, op.id, '(' + S.tries[op.id] + ')', String(e.message).split('\n')[0].slice(0, 80)); save(); await sleep(3000); continue; }
+      if (transient && S.tries[op.id] < 4) { delete S.inflight[op.id]; log('op will retry', op.t, op.id, '(' + S.tries[op.id] + ')', String(e.message).split('\n')[0].slice(0, 80)); save(); await sleep(3000); continue; }
       rec2 = { ok: false, err: String(e.message).split('\n')[0].slice(0, 160), ts: Date.now() }; log('op FAILED', op.t, op.id, String(e.message).split('\n')[0]);
     }
-    S.done[op.id] = rec2; save();
+    delete S.inflight[op.id]; S.done[op.id] = rec2; save();
     await publishState().catch(() => {}); // the app's spinner ends as soon as THIS request is done
   }
   const cutoff = Date.now() - 3 * 86400000;
