@@ -66,63 +66,47 @@ export function Banner() {
 
 // ---------- drawer (the hamburger menu): Gmail logo + mailboxes
 export function Drawer({ open, onClose, box, setBox, onSettings }) {
+  // A native overlay window (Modal): it is always on top of everything and needs no animation machinery, so it cannot end up hidden.
   const { list, status, online, cfg, act } = useMail();
   const ins = useSafeAreaInsets();
   const { width } = useWindowDimensions();
   const W = Math.min(320, Math.round(width * 0.85));
-  const x = useRef(new Animated.Value(0)).current;
-  const [mounted, setMounted] = useState(false);
-  useEffect(() => { // mounted first, THEN animated, with the JS driver: the panel can never end up stuck off-screen
-    if (open) setMounted(true);
-    else if (mounted) Animated.timing(x, { toValue: 0, duration: 170, useNativeDriver: false }).start(() => setMounted(false));
-  }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => {
-    if (!mounted || !open) return;
-    x.setValue(0);
-    Animated.timing(x, { toValue: 1, duration: 210, easing: Easing.out(Easing.cubic), useNativeDriver: false }).start();
-    act.diag('drawer shown');
-  }, [mounted]); // eslint-disable-line react-hooks/exhaustive-deps
-  const closeRef = useRef(onClose); closeRef.current = onClose;
-  const pan = useMemo(() => PanResponder.create({ // swipe the open panel to the left: close
-    onMoveShouldSetPanResponderCapture: (_, g) => g.dx < -12 && Math.abs(g.dx) > Math.abs(g.dy) * 1.5,
-    onPanResponderRelease: (_, g) => { if (g.dx < -50 || g.vx < -0.6) closeRef.current(); },
-  }), []);
-  if (!mounted) return null;
+  useEffect(() => { if (open) act.diag('menu opened (overlay window)'); }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
   const unread = status ? status.unread : list.filter((t) => t.unread && (t.flags || []).includes('inbox')).length;
   return (
-    <View style={st.drawerWrap}>
-      <Animated.View style={[StyleSheet.absoluteFill, { backgroundColor: '#000', opacity: x.interpolate({ inputRange: [0, 1], outputRange: [0, 0.4] }) }]}>
-        <Pressable style={{ flex: 1 }} onPress={onClose} />
-      </Animated.View>
-      <Animated.View {...pan.panHandlers} style={[st.drawer, { width: W, paddingTop: topPad(ins), left: x.interpolate({ inputRange: [0, 1], outputRange: [-W, 0] }) }]}>
-        <ScrollView contentContainerStyle={{ paddingBottom: 24 }}>
-          <View style={st.drawerHead}>
-            <MaterialCommunityIcons name="gmail" size={30} color={T.logo} />
-            <Text style={st.drawerLogo}>Gmail</Text>
-          </View>
-          {BOXES.map((b) => {
-            const sel = box === b.key, n = b.key === 'inbox' ? unread : 0;
-            return (
-              <Pressable key={b.key} onPress={press(() => { setBox(b.key); onClose(); })} style={({ pressed }) => [st.drawerRow, sel && { backgroundColor: T.tintSoft }, pressed && !sel && { backgroundColor: '#0000000F' }]}>
-                <Icon name={b.icon} size={24} color={sel ? T.chipInk : T.sub} style={{ width: 40 }} />
-                <Text style={[st.drawerLabel, sel && { fontWeight: '700', color: T.chipInk }]}>{b.name}</Text>
-                {n > 0 && <Text style={[st.drawerCount, sel && { fontWeight: '700', color: T.chipInk }]}>{n}</Text>}
-              </Pressable>
-            );
-          })}
-          <View style={{ height: hair, backgroundColor: T.line, marginVertical: 12, marginLeft: 16 }} />
-          <Pressable onPress={press(() => { onClose(); onSettings && onSettings(); })} style={({ pressed }) => [st.drawerRow, pressed && { backgroundColor: '#0000000F' }]}>
-            <Icon name="settings" size={24} color={T.sub} style={{ width: 40 }} />
-            <Text style={st.drawerLabel}>Settings</Text>
-          </Pressable>
-          <View style={{ height: hair, backgroundColor: T.line, marginVertical: 12, marginLeft: 16 }} />
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 28 }}>
-            <View style={{ width: 9, height: 9, borderRadius: 5, backgroundColor: !cfg ? T.red : online ? T.green : T.amber }} />
-            <Text style={{ color: T.faint, fontSize: 13, flex: 1 }}>{connText(cfg, online, status)}</Text>
-          </View>
-        </ScrollView>
-      </Animated.View>
-    </View>
+    <Modal transparent visible={open} animationType="fade" onRequestClose={onClose} statusBarTranslucent supportedOrientations={['portrait', 'landscape', 'landscape-left', 'landscape-right']}>
+      <View style={{ flex: 1, flexDirection: 'row' }}>
+        <View style={[st.drawerPanel, { width: W, paddingTop: topPad(ins) }]}>
+          <ScrollView contentContainerStyle={{ paddingBottom: 24 }}>
+            <View style={st.drawerHead}>
+              <MaterialCommunityIcons name="gmail" size={30} color={T.logo} />
+              <Text style={st.drawerLogo}>Gmail</Text>
+            </View>
+            {BOXES.map((b) => {
+              const sel = box === b.key, n = b.key === 'inbox' ? unread : 0;
+              return (
+                <Pressable key={b.key} onPress={press(() => { setBox(b.key); onClose(); })} style={({ pressed }) => [st.drawerRow, sel && { backgroundColor: T.tintSoft }, pressed && !sel && { backgroundColor: '#0000000F' }]}>
+                  <Icon name={b.icon} size={24} color={sel ? T.chipInk : T.sub} style={{ width: 40 }} />
+                  <Text style={[st.drawerLabel, sel && { fontWeight: '700', color: T.chipInk }]}>{b.name}</Text>
+                  {n > 0 && <Text style={[st.drawerCount, sel && { fontWeight: '700', color: T.chipInk }]}>{n}</Text>}
+                </Pressable>
+              );
+            })}
+            <View style={{ height: hair, backgroundColor: T.line, marginVertical: 12, marginLeft: 16 }} />
+            <Pressable onPress={press(() => { onClose(); setTimeout(() => onSettings && onSettings(), 350); })} style={({ pressed }) => [st.drawerRow, pressed && { backgroundColor: '#0000000F' }]}>
+              <Icon name="settings" size={24} color={T.sub} style={{ width: 40 }} />
+              <Text style={st.drawerLabel}>Settings</Text>
+            </Pressable>
+            <View style={{ height: hair, backgroundColor: T.line, marginVertical: 12, marginLeft: 16 }} />
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 28 }}>
+              <View style={{ width: 9, height: 9, borderRadius: 5, backgroundColor: !cfg ? T.red : online ? T.green : T.amber }} />
+              <Text style={{ color: T.faint, fontSize: 13, flex: 1 }}>{connText(cfg, online, status)}</Text>
+            </View>
+          </ScrollView>
+        </View>
+        <Pressable style={{ flex: 1, backgroundColor: '#00000066' }} onPress={onClose} accessibilityLabel="Close menu" />
+      </View>
+    </Modal>
   );
 }
 
@@ -755,6 +739,7 @@ const st = StyleSheet.create({
   // drawer + sheet
   drawerWrap: { ...StyleSheet.absoluteFillObject, zIndex: 60, elevation: 60 },
   drawer: { position: 'absolute', left: 0, top: 0, bottom: 0, backgroundColor: '#F6F8FC', borderTopRightRadius: 16, borderBottomRightRadius: 16, overflow: 'hidden' },
+  drawerPanel: { backgroundColor: '#F6F8FC', borderTopRightRadius: 16, borderBottomRightRadius: 16, overflow: 'hidden' },
   drawerHead: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 24, height: 64 },
   drawerLogo: { fontSize: 22, color: '#5F6368', fontWeight: '500' },
   drawerRow: { flexDirection: 'row', alignItems: 'center', height: 56, paddingLeft: 24, paddingRight: 24, marginRight: 12, borderTopRightRadius: 28, borderBottomRightRadius: 28 },
