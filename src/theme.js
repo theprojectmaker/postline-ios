@@ -1,17 +1,17 @@
-// iOS Mail palette: white lists, hairline separators, system blue, grouped grey for the sidebar.
+// Gmail (Material 3) palette: white list, light-blue "Compose" button, pale search pill, Google blue for actions.
 import { StyleSheet } from 'react-native';
 
 export const T = {
-  bg: '#FFFFFF', group: '#F2F2F7', card: '#FFFFFF', ink: '#000000', text: '#1C1C1E', sub: '#6C6C70', faint: '#8E8E93',
-  line: '#D1D1D6', fill: '#7676801F', tint: '#0A84FF', tintDark: '#0060DF', tintSoft: '#E6F1FF',
-  red: '#FF3B30', amber: '#FF9F0A', green: '#30B450',
+  bg: '#FFFFFF', read: '#F6F8FC', group: '#F6F8FC', card: '#FFFFFF', ink: '#1F1F1F', text: '#1F1F1F', sub: '#444746', faint: '#5E5E5E',
+  line: '#E3E3E3', outline: '#747775', pill: '#E9EEF6', fill: '#E9EEF6',
+  tint: '#0B57D0', tintDark: '#0842A0', tintSoft: '#D3E3FD', chip: '#C2E7FF', chipInk: '#001D35',
+  star: '#F4B400', red: '#B3261E', amber: '#F29900', green: '#188038', logo: '#EA4335', dark: '#2D2E30',
   pad: 16,
 };
 export const hair = StyleSheet.hairlineWidth;
-export const WIDE = 820;      // from this width: sidebar + list + conversation (iPad)
-export const SIDEBAR = 250;
-export const LISTW = 380;
+export const WIDE = 820;      // from this width: list + conversation side by side (iPad)
+export const LISTW = 400;
 
-// Avatar colours picked by a stable hash of the sender.
-const AV = ['#FF6B6B', '#F59F00', '#51CF66', '#339AF0', '#845EF7', '#F06595', '#20C997', '#FF922B'];
+// Gmail's letter avatars: a stable colour per sender.
+const AV = ['#D93025', '#E8710A', '#1E8E3E', '#1A73E8', '#9334E6', '#129EAF', '#B80672', '#5F6368', '#C26401', '#188038'];
 export const avatarColor = (s = '') => { let h = 0; for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0; return AV[h % AV.length]; };

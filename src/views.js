@@ -1,7 +1,7 @@
-// Mail screens: mailbox sidebar, thread list, conversation, compose sheet, status banner.
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, Animated, Easing, FlatList, KeyboardAvoidingView, Modal, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
-import { Ionicons } from '@expo/vector-icons';
+// Mail screens, styled like the Gmail app: search pill + drawer, thread list with letter avatars, conversation, compose.
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { ActivityIndicator, Alert, Animated, Easing, FlatList, KeyboardAvoidingView, Modal, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View, useWindowDimensions } from 'react-native';
+import { MaterialIcons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { WebView } from 'react-native-webview';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
@@ -10,25 +10,31 @@ import { fullDate, fwdPrefix, initial, lastToken, listDate, looksEmail, matchCon
 import { useMail } from './store';
 
 export const BOXES = [
-  { key: 'inbox', name: 'Inbox', icon: 'mail-outline', test: (t) => (t.flags || []).includes('inbox') },
-  { key: 'unread', name: 'Unread', icon: 'mail-unread-outline', test: (t) => t.unread },
-  { key: 'star', name: 'Starred', icon: 'star-outline', test: (t) => (t.flags || []).includes('star') },
-  { key: 'sent', name: 'Sent', icon: 'paper-plane-outline', test: (t) => (t.flags || []).includes('sent') },
-  { key: 'all', name: 'All Recent', icon: 'albums-outline', test: () => true },
+  { key: 'inbox', name: 'Inbox', icon: 'inbox', test: (t) => (t.flags || []).includes('inbox') },
+  { key: 'star', name: 'Starred', icon: 'star-border', test: (t) => (t.flags || []).includes('star') },
+  { key: 'sent', name: 'Sent', icon: 'send', test: (t) => (t.flags || []).includes('sent') },
+  { key: 'all', name: 'All mail', icon: 'mail-outline', test: () => true },
 ];
 const press = (fn) => () => { Haptics.selectionAsync().catch(() => {}); fn(); };
+const Icon = ({ name, size = 24, color = T.sub, style }) => <MaterialIcons name={name} size={size} color={color} style={style} />;
 
-function IconBtn({ name, onPress, color = T.tint, disabled, size = 24, label }) {
+function IconBtn({ name, onPress, color = T.sub, disabled, size = 24, label }) {
   return (
-    <Pressable onPress={press(onPress)} disabled={disabled} hitSlop={8} accessibilityLabel={label} style={({ pressed }) => [{ padding: 8, opacity: disabled ? 0.3 : pressed ? 0.5 : 1 }]}>
-      <Ionicons name={name} size={size} color={color} />
+    <Pressable onPress={press(onPress)} disabled={disabled} hitSlop={4} accessibilityLabel={label} style={({ pressed }) => [{ padding: 10, borderRadius: 24, backgroundColor: pressed ? '#0000000F' : 'transparent', opacity: disabled ? 0.35 : 1 }]}>
+      <Icon name={name} size={size} color={color} />
     </Pressable>
   );
 }
+const connText = (cfg, online, status) => (!cfg ? 'No iCloud key in this build' : online ? 'Connected through iCloud' : status ? 'Your computer’s bridge is offline' : 'Waiting for the bridge');
+const Avatar = ({ who, size = 40 }) => (
+  <View style={{ width: size, height: size, borderRadius: size / 2, backgroundColor: avatarColor(parseAddr(who).email), alignItems: 'center', justifyContent: 'center' }}>
+    <Text style={{ color: '#fff', fontSize: size * 0.45, fontWeight: '500' }}>{initial(who)}</Text>
+  </View>
+);
 
-// ---------- status banner
+// ---------- status banner (connection problems, failed sends)
 export function Banner() {
-  const { net, online, pending, failed, status, dismissFailed, retryFailed, cfg } = useMail();
+  const { net, online, failed, status, dismissFailed, retryFailed, cfg } = useMail();
   const ins = useSafeAreaInsets();
   const rows = [];
   if (!cfg) rows.push({ k: 'nokey', c: T.red, t: 'This build has no iCloud key. Install the latest TestFlight build.' });
@@ -38,14 +44,14 @@ export function Banner() {
   failed.filter((f) => Date.now() - (f.op.ts || 0) < 1800000).forEach((f) => rows.push({ k: f.op.id, c: T.red, t: `${f.op.t === 'send' ? 'Message to ' + (f.op.to || '').slice(0, 30) : 'A change'} failed: ${f.err}`, f }));
   if (!rows.length) return null;
   return (
-    <View style={{ paddingTop: ins.top }}>
+    <View style={{ paddingTop: ins.top, backgroundColor: T.bg }}>
       {rows.map((r) => (
-        <View key={r.k} style={[st.banner, { backgroundColor: r.c + '22' }]}>
-          <Ionicons name={r.f ? 'alert-circle' : 'information-circle'} size={18} color={r.c} />
+        <View key={r.k} style={[st.banner, { backgroundColor: r.c + '1F' }]}>
+          <Icon name={r.f ? 'error-outline' : 'info-outline'} size={18} color={r.c} />
           <Text style={[st.bannerText, { color: T.text }]}>{r.t}</Text>
           {r.f && (<>
             <Pressable onPress={() => retryFailed(r.f)} hitSlop={8}><Text style={st.bannerBtn}>Retry</Text></Pressable>
-            <Pressable onPress={() => dismissFailed(r.f.op.id)} hitSlop={8}><Ionicons name="close" size={18} color={T.sub} /></Pressable>
+            <Pressable onPress={() => dismissFailed(r.f.op.id)} hitSlop={8}><Icon name="close" size={18} color={T.sub} /></Pressable>
           </>)}
         </View>
       ))}
@@ -53,63 +59,111 @@ export function Banner() {
   );
 }
 
-// ---------- sidebar / mailbox picker
-export function Mailboxes({ box, setBox, wide }) {
+// ---------- drawer (the hamburger menu): Gmail logo + mailboxes
+export function Drawer({ open, onClose, box, setBox }) {
   const { list, status, online, cfg } = useMail();
   const ins = useSafeAreaInsets();
-  const count = (b) => (b.key === 'inbox' ? (status ? status.unread : list.filter((t) => b.test(t) && t.unread).length) : b.key === 'unread' ? list.filter((t) => t.unread).length : 0);
+  const { width } = useWindowDimensions();
+  const W = Math.min(320, Math.round(width * 0.85));
+  const x = useRef(new Animated.Value(0)).current;
+  const [mounted, setMounted] = useState(open);
+  useEffect(() => {
+    if (open) { setMounted(true); Animated.timing(x, { toValue: 1, duration: 230, easing: Easing.out(Easing.cubic), useNativeDriver: true }).start(); }
+    else Animated.timing(x, { toValue: 0, duration: 190, easing: Easing.in(Easing.cubic), useNativeDriver: true }).start(() => setMounted(false));
+  }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
+  if (!mounted) return null;
+  const unread = status ? status.unread : list.filter((t) => t.unread && (t.flags || []).includes('inbox')).length;
   return (
-    <ScrollView style={{ flex: 1, backgroundColor: T.group }} contentContainerStyle={{ paddingTop: ins.top + 12, paddingBottom: 30 }}>
-      <View style={{ paddingHorizontal: 20, marginBottom: 8 }}>
-        <Text style={st.bigTitle}>Mailboxes</Text>
-        <Text style={st.acct}>{(status && status.account) || 'Postline'}</Text>
-      </View>
-      <View style={st.group}>
-        {BOXES.map((b, i) => {
-          const sel = wide && box === b.key, n = count(b);
-          return (
-            <Pressable key={b.key} onPress={press(() => setBox(b.key))} style={({ pressed }) => [st.boxRow, sel && { backgroundColor: T.tintSoft }, pressed && { opacity: 0.6 }, i && { borderTopWidth: hair, borderTopColor: T.line }]}>
-              <Ionicons name={b.icon} size={22} color={T.tint} style={{ width: 30 }} />
-              <Text style={[st.boxName, sel && { fontWeight: '600' }]}>{b.name}</Text>
-              {n > 0 && <Text style={st.boxCount}>{n}</Text>}
-              {!wide && <Ionicons name="chevron-forward" size={16} color={T.line} style={{ marginLeft: 8 }} />}
-            </Pressable>
-          );
-        })}
-      </View>
-      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 22, marginTop: 18 }}>
-        <View style={{ width: 9, height: 9, borderRadius: 5, backgroundColor: !cfg ? T.red : online ? T.green : T.amber }} />
-        <Text style={{ color: T.sub, fontSize: 13, flex: 1 }}>{!cfg ? 'No iCloud key in this build' : online ? 'Connected through iCloud' : status ? 'Bridge offline' : 'Waiting for bridge'}</Text>
-      </View>
-    </ScrollView>
+    <View style={st.drawerWrap} pointerEvents="box-none">
+      <Animated.View style={[StyleSheet.absoluteFill, { backgroundColor: '#000', opacity: x.interpolate({ inputRange: [0, 1], outputRange: [0, 0.4] }) }]}>
+        <Pressable style={{ flex: 1 }} onPress={onClose} />
+      </Animated.View>
+      <Animated.View style={[st.drawer, { width: W, paddingTop: ins.top + 8, transform: [{ translateX: x.interpolate({ inputRange: [0, 1], outputRange: [-W, 0] }) }] }]}>
+        <ScrollView contentContainerStyle={{ paddingBottom: 24 }}>
+          <View style={st.drawerHead}>
+            <MaterialCommunityIcons name="gmail" size={30} color={T.logo} />
+            <Text style={st.drawerLogo}>Gmail</Text>
+          </View>
+          {BOXES.map((b) => {
+            const sel = box === b.key, n = b.key === 'inbox' ? unread : 0;
+            return (
+              <Pressable key={b.key} onPress={press(() => { setBox(b.key); onClose(); })} style={({ pressed }) => [st.drawerRow, sel && { backgroundColor: T.tintSoft }, pressed && !sel && { backgroundColor: '#0000000F' }]}>
+                <Icon name={b.icon} size={24} color={sel ? T.chipInk : T.sub} style={{ width: 40 }} />
+                <Text style={[st.drawerLabel, sel && { fontWeight: '700', color: T.chipInk }]}>{b.name}</Text>
+                {n > 0 && <Text style={[st.drawerCount, sel && { fontWeight: '700', color: T.chipInk }]}>{n}</Text>}
+              </Pressable>
+            );
+          })}
+          <View style={{ height: hair, backgroundColor: T.line, marginVertical: 12, marginLeft: 16 }} />
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 28 }}>
+            <View style={{ width: 9, height: 9, borderRadius: 5, backgroundColor: !cfg ? T.red : online ? T.green : T.amber }} />
+            <Text style={{ color: T.faint, fontSize: 13, flex: 1 }}>{connText(cfg, online, status)}</Text>
+          </View>
+        </ScrollView>
+      </Animated.View>
+    </View>
+  );
+}
+
+// ---------- account sheet (tap your picture): who you are + connection health
+export function AccountSheet({ open, onClose }) {
+  const { status, online, cfg, refresh } = useMail();
+  const email = (status && status.account) || 'Postline';
+  return (
+    <Modal transparent visible={open} animationType="fade" onRequestClose={onClose} statusBarTranslucent>
+      <Pressable style={st.sheetScrim} onPress={onClose}>
+        <Pressable style={st.sheet} onPress={() => {}}>
+          <View style={{ alignItems: 'center', paddingVertical: 8 }}>
+            <Avatar who={email} size={64} />
+            <Text style={{ fontSize: 18, color: T.ink, marginTop: 12 }}>{email}</Text>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 8 }}>
+              <View style={{ width: 9, height: 9, borderRadius: 5, backgroundColor: !cfg ? T.red : online ? T.green : T.amber }} />
+              <Text style={{ color: T.sub, fontSize: 14 }}>{connText(cfg, online, status)}</Text>
+            </View>
+          </View>
+          <Pressable onPress={() => { refresh(); onClose(); }} style={({ pressed }) => [st.outBtn, { alignSelf: 'center', marginTop: 16 }, pressed && { backgroundColor: '#0000000F' }]}>
+            <Icon name="refresh" size={18} color={T.sub} /><Text style={st.outBtnT}>Refresh now</Text>
+          </Pressable>
+        </Pressable>
+      </Pressable>
+    </Modal>
   );
 }
 
 // ---------- thread list
 function Row({ t, selected, onOpen }) {
+  const { act } = useMail();
   const star = (t.flags || []).includes('star');
   const sentBox = (t.flags || []).includes('sent') && !(t.flags || []).includes('inbox');
+  const u = !!t.unread;
   return (
-    <Pressable onPress={press(() => onOpen(t.id))} style={({ pressed }) => [st.row, selected && { backgroundColor: T.tint }, pressed && !selected && { backgroundColor: '#F2F2F7' }]}>
-      <View style={st.dotCol}>{t.unread && <View style={[st.dot, selected && { backgroundColor: '#fff' }]} />}</View>
-      <View style={{ flex: 1 }}>
+    <Pressable onPress={press(() => onOpen(t.id))} style={({ pressed }) => [st.row, { backgroundColor: selected ? T.tintSoft : u ? T.bg : T.read }, pressed && !selected && { backgroundColor: '#E8EDF5' }]}>
+      <Avatar who={t.from} />
+      <View style={{ flex: 1, marginLeft: 14 }}>
         <View style={{ flexDirection: 'row', alignItems: 'baseline' }}>
-          <Text numberOfLines={1} style={[st.from, selected && { color: '#fff' }]}>{sentBox ? 'To: ' : ''}{senderName(t.from)}</Text>
-          {t.n > 1 && <Text style={[st.cnt, selected && { color: '#fffc' }]}> {t.n}</Text>}
+          <Text numberOfLines={1} style={[st.from, u ? { fontWeight: '700', color: T.ink } : { color: T.sub }]}>{sentBox ? 'To: ' : ''}{senderName(t.from)}</Text>
+          {t.n > 1 && <Text style={st.cnt}> {t.n}</Text>}
           <View style={{ flex: 1 }} />
-          {star && <Ionicons name="star" size={12} color={selected ? '#fff' : T.amber} style={{ marginRight: 4 }} />}
-          {t.att && <Ionicons name="attach" size={14} color={selected ? '#fff' : T.faint} style={{ marginRight: 3 }} />}
-          <Text style={[st.when, selected && { color: '#fffc' }]}>{listDate(t.date)}</Text>
+          <Text style={[st.when, u && { color: T.ink, fontWeight: '700' }]}>{listDate(t.date)}</Text>
         </View>
-        <Text numberOfLines={1} style={[st.subj, selected && { color: '#fff' }]}>{t.subject}</Text>
-        <Text numberOfLines={2} style={[st.snip, selected && { color: '#fffd' }]}>{t.snippet}</Text>
+        <View style={{ flexDirection: 'row', alignItems: 'flex-start' }}>
+          <View style={{ flex: 1 }}>
+            <Text numberOfLines={1} style={[st.subj, u ? { fontWeight: '700', color: T.ink } : { color: T.sub }]}>{t.subject}</Text>
+            <Text numberOfLines={1} style={st.snip}>{t.snippet}</Text>
+          </View>
+          <View style={{ alignItems: 'center', marginLeft: 8, marginTop: -2 }}>
+            <Pressable onPress={press(() => act.star(t.id, !star))} hitSlop={10}>
+              <Icon name={star ? 'star' : 'star-border'} size={22} color={star ? T.star : T.outline} />
+            </Pressable>
+          </View>
+        </View>
       </View>
     </Pressable>
   );
 }
 
-export function ThreadList({ box, openId, onOpen, onBack, onCompose, wide }) {
-  const { list, refresh, net, search, cfg } = useMail();
+export function ThreadList({ box, openId, onOpen, onMenu, onAvatar, onCompose, wide }) {
+  const { list, refresh, net, search, cfg, status } = useMail();
   const ins = useSafeAreaInsets();
   const def = BOXES.find((b) => b.key === box) || BOXES[0];
   const [q, setQ] = useState('');
@@ -134,41 +188,39 @@ export function ThreadList({ box, openId, onOpen, onBack, onCompose, wide }) {
   const data = remote && remote.q === q.trim() && remote.items ? remote.items : items;
   return (
     <View style={{ flex: 1, backgroundColor: T.bg }}>
-      <View style={{ paddingTop: ins.top + 4, paddingHorizontal: 8, paddingBottom: 4 }}>
-        <View style={{ flexDirection: 'row', alignItems: 'center', minHeight: 44 }}>
-          {!wide ? (
-            <Pressable onPress={onBack} hitSlop={8} style={{ flexDirection: 'row', alignItems: 'center', width: 110 }}>
-              <Ionicons name="chevron-back" size={26} color={T.tint} /><Text style={{ color: T.tint, fontSize: 17 }}>Mailboxes</Text>
+      <View style={{ paddingTop: ins.top + 8, paddingHorizontal: 12, paddingBottom: 4 }}>
+        <View style={st.pill}>
+          <IconBtn name="menu" onPress={onMenu} label="Menu" />
+          <TextInput value={q} onChangeText={setQ} placeholder="Search in mail" placeholderTextColor={T.faint} returnKeyType="search" onSubmitEditing={runRemote} style={st.pillInput} autoCorrect={false} autoCapitalize="none" />
+          {!!q ? <IconBtn name="close" onPress={() => setQ('')} label="Clear" /> : (
+            <Pressable onPress={press(onAvatar)} hitSlop={6} style={{ marginRight: 8 }} accessibilityLabel="Account">
+              <Avatar who={(status && status.account) || 'P'} size={32} />
             </Pressable>
-          ) : <View style={{ width: 8 }} />}
-          <View style={{ flex: 1 }} />
-          <IconBtn name="create-outline" onPress={() => onCompose()} label="Compose" />
-        </View>
-        <Text style={st.bigTitle2}>{def.name}</Text>
-        <View style={st.search}>
-          <Ionicons name="search" size={16} color={T.faint} />
-          <TextInput value={q} onChangeText={setQ} placeholder="Search" placeholderTextColor={T.faint} returnKeyType="search" onSubmitEditing={runRemote} style={st.searchInput} autoCorrect={false} autoCapitalize="none" />
-          {!!q && <Pressable onPress={() => setQ('')} hitSlop={8}><Ionicons name="close-circle" size={17} color={T.faint} /></Pressable>}
+          )}
         </View>
         {!!q.trim() && (
-          <Pressable onPress={runRemote} style={{ paddingVertical: 8, paddingHorizontal: 6 }}>
-            <Text style={{ color: T.tint, fontSize: 15 }}>
+          <Pressable onPress={runRemote} style={{ paddingVertical: 10, paddingHorizontal: 8 }}>
+            <Text style={{ color: T.tint, fontSize: 14 }}>
               {remote && remote.q === q.trim() ? (remote.items === null ? 'Searching all of Gmail…' : remote.err ? `Search failed: ${remote.err}` : remote.timeout ? 'No answer from your computer — tap to retry' : `Gmail search: ${remote.items.length} result${remote.items.length === 1 ? '' : 's'}`) : 'Search all of Gmail for “' + q.trim() + '”'}
             </Text>
           </Pressable>
         )}
       </View>
+      <Text style={st.boxLabel}>{def.name}</Text>
       <FlatList
         data={data} keyExtractor={(t) => t.id} keyboardDismissMode="on-drag"
         renderItem={({ item }) => <Row t={item} selected={wide && openId === item.id} onOpen={onOpen} />}
-        ItemSeparatorComponent={() => <View style={{ height: hair, backgroundColor: T.line, marginLeft: 34 }} />}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={async () => { setRefreshing(true); await refresh(); setRefreshing(false); }} />}
         ListEmptyComponent={<View style={{ padding: 40, alignItems: 'center' }}>
           {!cfg ? <Text style={st.empty}>This build has no iCloud key.</Text>
-            : net.busy && !list.length ? <ActivityIndicator /> : <Text style={st.empty}>{q ? 'No matches' : list.length ? `No messages in ${def.name}` : 'Your mail will appear here once your computer’s bridge has synced.'}</Text>}
+            : net.busy && !list.length ? <ActivityIndicator /> : <Text style={st.empty}>{q ? 'No matches' : list.length ? `Nothing in ${def.name}` : 'Your mail will appear here once your computer’s bridge has synced.'}</Text>}
         </View>}
-        contentContainerStyle={{ paddingBottom: 40 }}
+        contentContainerStyle={{ paddingBottom: ins.bottom + 96 }}
       />
+      <Pressable onPress={press(() => onCompose())} style={({ pressed }) => [st.fab, { bottom: ins.bottom + 16 }, pressed && { backgroundColor: '#B3DEF5' }]} accessibilityLabel="Compose">
+        <Icon name="edit" size={24} color={T.chipInk} />
+        <Text style={st.fabT}>Compose</Text>
+      </Pressable>
     </View>
   );
 }
@@ -176,34 +228,46 @@ export function ThreadList({ box, openId, onOpen, onBack, onCompose, wide }) {
 // ---------- conversation
 function MessageHtml({ html }) {
   const [h, setH] = useState(300);
-  const doc = `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{font:16px -apple-system,Helvetica,sans-serif;color:#1c1c1e;margin:0;word-wrap:break-word;overflow-wrap:anywhere}img{max-width:100%;height:auto}table{max-width:100%}a{color:#0a84ff}blockquote{margin:0 0 0 8px;padding-left:10px;border-left:3px solid #d1d1d6;color:#6c6c70}</style></head><body>${html}<script>function s(){window.ReactNativeWebView.postMessage(String(document.documentElement.scrollHeight))}window.onload=s;setTimeout(s,400);setTimeout(s,1500)</script></body></html>`;
+  const doc = `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{font:15px -apple-system,Helvetica,sans-serif;color:#1f1f1f;margin:0;word-wrap:break-word;overflow-wrap:anywhere}img{max-width:100%;height:auto}table{max-width:100%}a{color:#0b57d0}blockquote{margin:0 0 0 8px;padding-left:10px;border-left:3px solid #e3e3e3;color:#444746}</style></head><body>${html}<script>function s(){window.ReactNativeWebView.postMessage(String(document.documentElement.scrollHeight))}window.onload=s;setTimeout(s,400);setTimeout(s,1500)</script></body></html>`;
   return <WebView originWhitelist={['*']} source={{ html: doc }} scrollEnabled={false} style={{ height: h, backgroundColor: 'transparent' }} onMessage={(e) => { const n = Number(e.nativeEvent.data); if (n > 0) setH(Math.min(n + 4, 6000)); }}
     onShouldStartLoadWithRequest={(r) => r.url === 'about:blank' || r.url.startsWith('data:') || r.url.startsWith('about:')} javaScriptEnabled />;
 }
 
-function Message({ m, open, toggle }) {
+function Message({ m, open, toggle, me, onReply }) {
   const [fmt, setFmt] = useState(false);
-  const me = (m.labels || []).includes('SENT');
-  const col = avatarColor(parseAddr(m.from).email);
+  const [det, setDet] = useState(false);
+  const mine = (m.labels || []).includes('SENT');
+  const toNames = validEmails(m.to).map((a) => (parseAddr(a).email.toLowerCase() === me ? 'me' : senderName(a)));
+  const toLine = toNames.length ? `to ${toNames.slice(0, 2).join(', ')}${toNames.length > 2 ? ` +${toNames.length - 2}` : ''}` : 'to me';
   return (
     <View style={st.msg}>
       <Pressable onPress={toggle} style={{ flexDirection: 'row', alignItems: 'center' }}>
-        <View style={[st.avatar, { backgroundColor: col }]}><Text style={st.avatarT}>{initial(m.from)}</Text></View>
-        <View style={{ flex: 1, marginLeft: 10 }}>
-          <Text style={st.msgFrom} numberOfLines={1}>{me ? 'Me' : senderName(m.from)}</Text>
-          <Text style={st.msgTo} numberOfLines={1}>{open ? `To: ${m.to || 'me'}` : m.snippet}</Text>
+        <Avatar who={m.from} />
+        <View style={{ flex: 1, marginLeft: 14 }}>
+          <Text style={st.msgFrom} numberOfLines={1}>{mine ? 'me' : senderName(m.from)}</Text>
+          {open
+            ? <Pressable onPress={() => setDet(!det)} hitSlop={6} style={{ flexDirection: 'row', alignItems: 'center' }}><Text style={st.msgTo} numberOfLines={1}>{toLine}</Text><Icon name={det ? 'expand-less' : 'expand-more'} size={16} color={T.faint} /></Pressable>
+            : <Text style={st.msgTo} numberOfLines={1}>{m.snippet}</Text>}
         </View>
-        <Text style={st.msgDate}>{open ? fullDate(m.date) : listDate(m.date)}</Text>
+        <Text style={st.msgDate}>{open ? listDate(m.date) : listDate(m.date)}</Text>
+        {open && <IconBtn name="reply" size={20} onPress={onReply} label="Reply" />}
       </Pressable>
       {open && (
         <View style={{ marginTop: 12 }}>
-          {!!m.cc && <Text style={[st.msgTo, { marginBottom: 6 }]}>Cc: {m.cc}</Text>}
+          {det && (
+            <View style={st.details}>
+              <Text style={st.detL}>from <Text style={st.detV}>{m.from}</Text></Text>
+              <Text style={st.detL}>to <Text style={st.detV}>{m.to || 'me'}</Text></Text>
+              {!!m.cc && <Text style={st.detL}>cc <Text style={st.detV}>{m.cc}</Text></Text>}
+              <Text style={st.detL}>date <Text style={st.detV}>{fullDate(m.date)}</Text></Text>
+            </View>
+          )}
           {fmt && m.html ? <MessageHtml html={m.html} /> : <Text selectable style={st.body}>{m.text || '(no text)'}</Text>}
           {!!m.html && (
-            <Pressable onPress={() => setFmt(!fmt)} style={{ marginTop: 10 }}><Text style={{ color: T.tint, fontSize: 14 }}>{fmt ? 'Show plain text' : 'Show formatted message'}</Text></Pressable>
+            <Pressable onPress={() => setFmt(!fmt)} style={{ marginTop: 10 }}><Text style={{ color: T.tint, fontSize: 13 }}>{fmt ? 'Show plain text' : 'Show formatted message'}</Text></Pressable>
           )}
           {(m.atts || []).map((a, i) => (
-            <View key={i} style={st.att}><Ionicons name="document-attach-outline" size={18} color={T.sub} /><Text style={{ flex: 1, color: T.text }} numberOfLines={1}>{a.name}</Text><Text style={{ color: T.faint, fontSize: 12 }}>{Math.max(1, Math.round(a.size / 1024))} KB</Text></View>
+            <View key={i} style={st.att}><Icon name="attach-file" size={18} color={T.sub} /><Text style={{ flex: 1, color: T.text, fontSize: 14 }} numberOfLines={1}>{a.name}</Text><Text style={{ color: T.faint, fontSize: 12 }}>{Math.max(1, Math.round(a.size / 1024))} KB</Text></View>
           ))}
           {(m.atts || []).length > 0 && <Text style={{ color: T.faint, fontSize: 12, marginTop: 4 }}>Attachments can be downloaded from Gmail on a normal network.</Text>}
         </View>
@@ -232,6 +296,7 @@ export function Conversation({ id, onBack, onCompose, wide, onGone }) {
   const msgs = (d && d.msgs) || [];
   const me = ((status && status.account) || '').toLowerCase();
   const star = sum && (sum.flags || []).includes('star');
+  const inInbox = sum && (sum.flags || []).includes('inbox');
   const replyTo = (all) => {
     const last = [...msgs].reverse().find((m) => !(m.labels || []).includes('SENT')) || msgs[msgs.length - 1];
     if (!last) return;
@@ -243,77 +308,103 @@ export function Conversation({ id, onBack, onCompose, wide, onGone }) {
   };
   const fwd = () => { const m = msgs[msgs.length - 1]; if (m) onCompose({ subject: fwdPrefix(d.subject), body: `\n\n---------- Forwarded message ----------\nFrom: ${m.from}\nDate: ${fullDate(m.date)}\nSubject: ${m.subject}\nTo: ${m.to}\n\n${m.text}` }); };
   const confirmTrash = () => Alert.alert('Move to Trash?', 'This conversation will be moved to Trash in Gmail.', [{ text: 'Cancel', style: 'cancel' }, { text: 'Move to Trash', style: 'destructive', onPress: () => { act.trash(id); onGone(); } }]);
+  const more = () => Alert.alert('', undefined, [
+    { text: 'Reply all', onPress: () => replyTo(true) }, { text: 'Forward', onPress: fwd },
+    { text: 'Mark as unread', onPress: () => { act.markRead(id, false); onGone(); } }, { text: 'Cancel', style: 'cancel' },
+  ]);
   return (
     <View style={{ flex: 1, backgroundColor: T.bg }}>
       <View style={[st.convBar, { paddingTop: ins.top + 4 }]}>
-        {!wide ? (
-          <Pressable onPress={onBack} hitSlop={8} style={{ flexDirection: 'row', alignItems: 'center', width: 80 }}><Ionicons name="chevron-back" size={26} color={T.tint} /><Text style={{ color: T.tint, fontSize: 17 }}>Back</Text></Pressable>
-        ) : null}
+        {!wide ? <IconBtn name="arrow-back" onPress={onBack} label="Back" /> : <View style={{ width: 8 }} />}
         <View style={{ flex: 1 }} />
-        <IconBtn name={star ? 'star' : 'star-outline'} color={star ? T.amber : T.tint} onPress={() => act.star(id, !star)} label="Star" />
-        <IconBtn name="mail-unread-outline" onPress={() => { act.markRead(id, false); onGone(); }} label="Mark unread" />
-        <IconBtn name="archive-outline" onPress={() => { act.archive(id); onGone(); }} label="Archive" />
-        <IconBtn name="trash-outline" onPress={confirmTrash} label="Trash" />
+        <IconBtn name="archive" onPress={() => { act.archive(id); onGone(); }} label="Archive" />
+        <IconBtn name="delete-outline" onPress={confirmTrash} label="Delete" />
+        <IconBtn name="mark-email-unread" onPress={() => { act.markRead(id, false); onGone(); }} label="Mark as unread" />
+        <IconBtn name="more-vert" onPress={more} label="More" />
       </View>
-      <ScrollView contentContainerStyle={{ padding: 18, paddingBottom: 120 }}>
-        <Text style={st.convTitle}>{(d && d.subject) || (sum && sum.subject)}</Text>
+      <ScrollView contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: ins.bottom + 40 }}>
+        <View style={{ flexDirection: 'row', alignItems: 'flex-start', marginTop: 8 }}>
+          <Text style={st.convTitle}>{(d && d.subject) || (sum && sum.subject)}</Text>
+          <IconBtn name={star ? 'star' : 'star-border'} color={star ? T.star : T.outline} onPress={() => act.star(id, !star)} label="Star" />
+        </View>
+        {inInbox && <View style={st.chipRow}><View style={st.chipLbl}><Text style={st.chipLblT}>Inbox</Text></View></View>}
         {loading && !msgs.length && <View style={{ padding: 30, alignItems: 'center' }}><ActivityIndicator /><Text style={{ color: T.sub, marginTop: 10 }}>Fetching from your computer…</Text></View>}
         {!loading && !msgs.length && <Text style={st.empty}>This conversation isn’t available yet. Check that your computer’s bridge is running.</Text>}
-        {msgs.map((m, i) => <Message key={m.id} m={m} open={!!openIds[m.id]} toggle={() => setOpenIds((o) => ({ ...o, [m.id]: !o[m.id] }))} />)}
+        {msgs.map((m) => <Message key={m.id} m={m} me={me} open={!!openIds[m.id]} toggle={() => setOpenIds((o) => ({ ...o, [m.id]: !o[m.id] }))} onReply={() => replyTo(false)} />)}
+        {!!msgs.length && (
+          <View style={st.replyRow}>
+            <Pressable onPress={press(() => replyTo(false))} style={({ pressed }) => [st.outBtn, pressed && { backgroundColor: '#0000000F' }]}><Icon name="reply" size={18} color={T.sub} /><Text style={st.outBtnT}>Reply</Text></Pressable>
+            <Pressable onPress={press(() => replyTo(true))} style={({ pressed }) => [st.outBtn, pressed && { backgroundColor: '#0000000F' }]}><Icon name="reply-all" size={18} color={T.sub} /><Text style={st.outBtnT}>Reply all</Text></Pressable>
+            <Pressable onPress={press(fwd)} style={({ pressed }) => [st.outBtn, pressed && { backgroundColor: '#0000000F' }]}><Icon name="forward" size={18} color={T.sub} /><Text style={st.outBtnT}>Forward</Text></Pressable>
+          </View>
+        )}
       </ScrollView>
-      <View style={[st.actions, { paddingBottom: ins.bottom + 8 }]}>
-        <IconBtn name="arrow-undo-outline" onPress={() => replyTo(false)} disabled={!msgs.length} label="Reply" />
-        <IconBtn name="arrow-undo-circle-outline" onPress={() => replyTo(true)} disabled={!msgs.length} label="Reply all" />
-        <IconBtn name="arrow-redo-outline" onPress={fwd} disabled={!msgs.length} label="Forward" />
-      </View>
     </View>
   );
 }
 
-// ---------- "Sending…" pop-up: spins while the message travels, flips to a check when Gmail has sent it
-export function SendPopup() {
+// ---------- "Sending…" banner: hovers at the top of the screen until Gmail has sent the message; the app underneath stays usable
+export function SendBanner() {
   const { sends, clearSend, online } = useMail();
-  const cur = sends[sends.length - 1];
-  const pop = useRef(new Animated.Value(0)).current;
+  const ins = useSafeAreaInsets();
+  const slide = useRef(new Animated.Value(0)).current;   // 0 hidden, 1 shown
   const spin = useRef(new Animated.Value(0)).current;
-  const status = cur && cur.status;
-  const curId = cur && cur.id;
+  const bar = useRef(new Animated.Value(0)).current;
+  const active = sends.filter((s) => s.status === 'sending' || s.status === 'queued');
+  const failed = sends.filter((s) => s.status === 'failed');
+  const done = sends.filter((s) => s.status === 'sent');
+  const phase = active.length ? 'sending' : failed.length ? 'failed' : done.length ? 'sent' : null;
+  const shown = useRef(null);
+  if (phase) shown.current = { phase, active, failed, done };
+  const [vis, setVis] = useState(false);
   useEffect(() => {
-    if (!curId) { pop.setValue(0); return; }
-    Animated.spring(pop, { toValue: 1, useNativeDriver: true, friction: 7, tension: 90 }).start();
-  }, [curId]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (phase) { setVis(true); Animated.spring(slide, { toValue: 1, useNativeDriver: true, friction: 9, tension: 70 }).start(); }
+    else Animated.timing(slide, { toValue: 0, duration: 240, easing: Easing.in(Easing.cubic), useNativeDriver: true }).start(({ finished }) => finished && setVis(false));
+  }, [!!phase]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
-    if (status !== 'sending' && status !== 'queued') return undefined;
-    const loop = Animated.loop(Animated.timing(spin, { toValue: 1, duration: 900, easing: Easing.linear, useNativeDriver: true }));
-    loop.start();
-    return () => loop.stop();
-  }, [status]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => {
-    if (!curId || status === 'sending' || status === 'queued') return undefined;
-    if (status === 'sent') Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-    const t = setTimeout(() => Animated.timing(pop, { toValue: 0, duration: 220, useNativeDriver: true }).start(() => clearSend(curId)), status === 'failed' ? 4000 : 1600);
+    if (phase !== 'sending') return undefined;
+    const a = Animated.loop(Animated.timing(spin, { toValue: 1, duration: 900, easing: Easing.linear, useNativeDriver: true }));
+    const b = Animated.loop(Animated.timing(bar, { toValue: 1, duration: 1300, easing: Easing.inOut(Easing.quad), useNativeDriver: true }));
+    a.start(); b.start();
+    return () => { a.stop(); b.stop(); };
+  }, [phase]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { // finished results stay a moment, then leave
+    if (phase === 'sent') Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+    if (phase !== 'sent' && phase !== 'failed') return undefined;
+    const ids = (phase === 'sent' ? done : failed).map((s) => s.id);
+    const t = setTimeout(() => ids.forEach(clearSend), phase === 'failed' ? 4500 : 2200);
     return () => clearTimeout(t);
-  }, [status, curId]); // eslint-disable-line react-hooks/exhaustive-deps
-  if (!cur) return null;
+  }, [phase, done.length, failed.length]); // eslint-disable-line react-hooks/exhaustive-deps
+  const cur = shown.current;
+  if (!vis || !cur) return null;
   const rot = spin.interpolate({ inputRange: [0, 1], outputRange: ['0deg', '360deg'] });
-  const who = (cur.to || '').split(',')[0].replace(/<.*>/, '').trim();
+  const first = (cur.active[0] || cur.failed[0] || cur.done[0]) || {};
+  const who = (first.to || first.bcc || '').split(',')[0].replace(/<.*>/, '').trim();
+  const n = cur.active.length;
+  const title = cur.phase === 'sending' ? (n > 1 ? `Sending ${n} messages…` : 'Sending…') : cur.phase === 'sent' ? 'Message sent' : 'Couldn’t send message';
+  const sub = cur.phase === 'sending' ? (!online ? 'Waiting for your computer…' : n === 1 && who ? 'To ' + who : '') : cur.phase === 'failed' ? 'See the notice below to retry' : (who ? 'To ' + who : '');
   return (
-    <Modal transparent visible animationType="none" statusBarTranslucent supportedOrientations={['portrait', 'landscape']}>
-    <View pointerEvents="none" style={st.popWrap}>
-      <Animated.View style={[st.pop, { opacity: pop, transform: [{ scale: pop.interpolate({ inputRange: [0, 1], outputRange: [0.85, 1] }) }] }]}>
-        {status === 'sending' || status === 'queued' ? <Animated.View style={{ transform: [{ rotate: rot }] }}><Ionicons name="sync" size={34} color={T.tint} /></Animated.View>
-          : status === 'sent' ? <Ionicons name="checkmark-circle" size={40} color={T.green} /> : <Ionicons name="close-circle" size={40} color={T.red} />}
-        <Text style={st.popTitle}>{status === 'sending' || status === 'queued' ? 'Sending…' : status === 'sent' ? 'Sent' : 'Couldn’t send'}</Text>
-        <Text style={st.popSub} numberOfLines={2}>{status === 'failed' ? (cur.err || 'Tap Retry in the banner.') : status === 'queued' && !online ? 'Waiting for your PC…' : who ? 'To ' + who : ''}</Text>
+    <View pointerEvents="none" style={[st.sbWrap, { top: ins.top + 8 }]}>
+      <Animated.View style={[st.sb, { opacity: slide, transform: [{ translateY: slide.interpolate({ inputRange: [0, 1], outputRange: [-90, 0] }) }, { scale: slide.interpolate({ inputRange: [0, 1], outputRange: [0.92, 1] }) }] }]}>
+        <View style={{ width: 28, alignItems: 'center' }}>
+          {cur.phase === 'sending' ? <Animated.View style={{ transform: [{ rotate: rot }] }}><Icon name="autorenew" size={24} color="#A8C7FA" /></Animated.View>
+            : cur.phase === 'sent' ? <Icon name="check-circle" size={26} color="#6DD58C" /> : <Icon name="error" size={26} color="#F2B8B5" />}
+        </View>
+        <View style={{ marginLeft: 12, flexShrink: 1 }}>
+          <Text style={st.sbT}>{title}</Text>
+          {!!sub && <Text style={st.sbS} numberOfLines={1}>{sub}</Text>}
+        </View>
+        {cur.phase === 'sending' && (
+          <View style={st.sbTrack}><Animated.View style={[st.sbBar, { transform: [{ translateX: bar.interpolate({ inputRange: [0, 1], outputRange: [-120, 300] }) }] }]} /></View>
+        )}
       </Animated.View>
     </View>
-    </Modal>
   );
 }
 
 // ---------- compose
 export function Compose({ draft, onClose }) {
-  const { act, contacts, suggestRemote } = useMail();
+  const { act, contacts, suggestRemote, status } = useMail();
   const ins = useSafeAreaInsets();
   const [focus, setFocus] = useState('to');
   const [dirBusy, setDirBusy] = useState('');
@@ -321,10 +412,10 @@ export function Compose({ draft, onClose }) {
   const [cc, setCc] = useState(draft.cc || '');
   const [subject, setSubject] = useState(draft.subject || '');
   const [body, setBody] = useState(draft.body || '');
-  const [showCc, setShowCc] = useState(!!draft.cc);
+  const [more, setMore] = useState(!!draft.cc);
   const [bcc, setBcc] = useState('');
-  const [showBcc, setShowBcc] = useState(false);
   const bodyRef = useRef(null);
+  const [typed, setTyped] = useState(false);
   const field = focus === 'bcc' ? bcc : focus === 'cc' ? cc : to;
   const token = lastToken(field);
   const taken = [...validEmails(to), ...validEmails(cc), ...validEmails(bcc)];
@@ -338,7 +429,7 @@ export function Compose({ draft, onClose }) {
   // everyone who matches what is typed, into Bcc (so replies are not sent to the whole list), at most 100 per message
   const addAll = () => {
     const group = all.slice(0, 100);
-    setShowBcc(true); setFocus('bcc');
+    setMore(true); setFocus('bcc');
     setBcc((v) => { const base = v.replace(/[,\s]+$/, ''); return (base ? base + ', ' : '') + group.map((c) => c.e).join(', ') + ', '; });
     setTo((v) => (lastToken(v) && focus === 'to' ? v.slice(0, v.lastIndexOf(',') + 1) : v));
     setCc((v) => (lastToken(v) && focus === 'cc' ? v.slice(0, v.lastIndexOf(',') + 1) : v));
@@ -355,26 +446,29 @@ export function Compose({ draft, onClose }) {
     if (!subject.trim() && !draft.threadId) Alert.alert('Send without a subject?', undefined, [{ text: 'Cancel', style: 'cancel' }, { text: 'Send', onPress: go }]); else go();
   };
   const cancel = () => { if (!body.trim() && !to.trim() && !subject.trim()) return onClose(); Alert.alert('Discard this message?', undefined, [{ text: 'Keep editing', style: 'cancel' }, { text: 'Discard', style: 'destructive', onPress: onClose }]); };
+  const rec = { keyboardType: 'email-address', autoCapitalize: 'none', autoCorrect: false, style: st.input };
   return (
-    <Modal visible animationType="slide" presentationStyle="pageSheet" onRequestClose={cancel}>
+    <Modal visible animationType="slide" presentationStyle="fullScreen" onRequestClose={cancel}>
       <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={{ flex: 1, backgroundColor: T.bg }}>
-        <View style={st.compBar}>
-          <Pressable onPress={cancel} hitSlop={8}><Text style={{ color: T.tint, fontSize: 17 }}>Cancel</Text></Pressable>
-          <Text style={{ fontSize: 17, fontWeight: '600', color: T.text }}>{draft.threadId ? 'Reply' : 'New Message'}</Text>
-          <Pressable onPress={send} hitSlop={8} style={st.sendBtn}><Ionicons name="arrow-up" size={20} color="#fff" /></Pressable>
+        <View style={[st.compBar, { paddingTop: ins.top + 6 }]}>
+          <IconBtn name="arrow-back" onPress={cancel} label="Close" />
+          <View style={{ flex: 1 }} />
+          <IconBtn name="send" color={T.tint} onPress={send} label="Send" />
         </View>
         <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: ins.bottom + 40 }}>
-          <Field label="To"><TextInput value={to} onChangeText={setTo} onFocus={() => setFocus('to')} autoFocus={!draft.to} keyboardType="email-address" autoCapitalize="none" autoCorrect={false} style={st.input} placeholder="name@example.com" placeholderTextColor={T.faint} /></Field>
-          {showCc ? <Field label="Cc"><TextInput value={cc} onChangeText={setCc} onFocus={() => setFocus('cc')} keyboardType="email-address" autoCapitalize="none" autoCorrect={false} style={st.input} /></Field>
-            : <Pressable onPress={() => setShowCc(true)} style={st.field}><Text style={st.fieldL}>Cc</Text><Text style={{ color: T.faint, fontSize: 16 }}>Add Cc</Text></Pressable>}
-          {showBcc
-            ? <Field label="Bcc"><TextInput value={bcc} onChangeText={setBcc} onFocus={() => setFocus('bcc')} keyboardType="email-address" autoCapitalize="none" autoCorrect={false} style={st.input} /></Field>
-            : <Pressable onPress={() => { setShowBcc(true); setFocus('bcc'); }} style={st.field}><Text style={st.fieldL}>Bcc</Text><Text style={{ color: T.faint, fontSize: 16 }}>Add Bcc</Text></Pressable>}
-          {token.length >= 1 && (
+          <View style={st.field}><Text style={st.fieldL}>From</Text><Text style={[st.input, { color: T.ink }]} numberOfLines={1}>{(status && status.account) || 'me'}</Text></View>
+          <View style={st.field}>
+            <Text style={st.fieldL}>To</Text>
+            <TextInput value={to} onChangeText={(v) => { setTyped(true); setTo(v); }} onFocus={() => setFocus('to')} autoFocus={!draft.to} {...rec} />
+            <IconBtn name={more ? 'expand-less' : 'expand-more'} onPress={() => setMore(!more)} label="Show Cc and Bcc" />
+          </View>
+          {more && <View style={st.field}><Text style={st.fieldL}>Cc</Text><TextInput value={cc} onChangeText={(v) => { setTyped(true); setCc(v); }} onFocus={() => setFocus('cc')} {...rec} /></View>}
+          {more && <View style={st.field}><Text style={st.fieldL}>Bcc</Text><TextInput value={bcc} onChangeText={(v) => { setTyped(true); setBcc(v); }} onFocus={() => setFocus('bcc')} {...rec} /></View>}
+          {typed && token.length >= 1 && (
             <View style={st.picks}>
               {picks.map((c) => (
-                <Pressable key={c.e} onPress={() => choose(c)} style={({ pressed }) => [st.pick, pressed && { backgroundColor: T.group }]}>
-                  <View style={[st.pickAv, { backgroundColor: avatarColor(c.e) }]}><Text style={st.avatarT}>{initial(c.n || c.e)}</Text></View>
+                <Pressable key={c.e} onPress={() => choose(c)} style={({ pressed }) => [st.pick, pressed && { backgroundColor: T.read }]}>
+                  <Avatar who={c.n ? `${c.n} <${c.e}>` : c.e} size={36} />
                   <View style={{ flex: 1 }}>
                     <Text style={st.pickName} numberOfLines={1}>{c.n || c.e.split('@')[0]}</Text>
                     <Text style={st.pickMail} numberOfLines={1}>{c.e}</Text>
@@ -383,64 +477,77 @@ export function Compose({ draft, onClose }) {
               ))}
               {token.length >= 2 && all.length >= 2 && (
                 <Pressable onPress={addAll} style={st.pick}>
-                  <Ionicons name="people" size={20} color={T.tint} style={{ width: 32, textAlign: 'center' }} />
-                  <Text style={{ color: T.tint, fontSize: 15, flex: 1 }}>Add all {Math.min(all.length, 100)} matching “{token}” to Bcc{all.length > 100 ? ` (first 100 of ${all.length})` : ''}</Text>
+                  <Icon name="group-add" size={22} color={T.tint} style={{ width: 36, textAlign: 'center' }} />
+                  <Text style={{ color: T.tint, fontSize: 14, flex: 1 }}>Add all {Math.min(all.length, 100)} matching “{token}” to Bcc{all.length > 100 ? ` (first 100 of ${all.length})` : ''}</Text>
                 </Pressable>
               )}
               {token.length >= 2 && (
                 <Pressable onPress={askDirectory} disabled={!!dirBusy} style={st.pick}>
-                  {dirBusy === token ? <ActivityIndicator style={{ width: 32 }} /> : <Ionicons name="search" size={20} color={T.tint} style={{ width: 32, textAlign: 'center' }} />}
-                  <Text style={{ color: T.tint, fontSize: 15, flex: 1 }}>
+                  {dirBusy === token ? <ActivityIndicator style={{ width: 36 }} /> : <Icon name="search" size={22} color={T.tint} style={{ width: 36, textAlign: 'center' }} />}
+                  <Text style={{ color: T.tint, fontSize: 14, flex: 1 }}>
                     {dirBusy === token ? 'Searching the school directory…' : `${picks.length ? 'Search' : 'No match yet. Search'} the school directory for “${token}”`}
                   </Text>
                 </Pressable>
               )}
             </View>
           )}
-          <Field label="Subject"><TextInput value={subject} onChangeText={setSubject} style={st.input} /></Field>
-          <TextInput ref={bodyRef} value={body} onChangeText={setBody} multiline autoFocus={!!draft.to} textAlignVertical="top" style={st.compBody} placeholder="Message" placeholderTextColor={T.faint} />
+          <View style={st.field}><TextInput value={subject} onChangeText={setSubject} placeholder="Subject" placeholderTextColor={T.faint} style={[st.input, { fontSize: 17 }]} /></View>
+          <TextInput ref={bodyRef} value={body} onChangeText={setBody} multiline autoFocus={!!draft.to} textAlignVertical="top" style={st.compBody} placeholder="Compose email" placeholderTextColor={T.faint} />
         </ScrollView>
       </KeyboardAvoidingView>
     </Modal>
   );
 }
-const Field = ({ label, children }) => <View style={st.field}><Text style={st.fieldL}>{label}</Text><View style={{ flex: 1 }}>{children}</View></View>;
 
 const st = StyleSheet.create({
-  popWrap: { ...StyleSheet.absoluteFillObject, alignItems: 'center', justifyContent: 'center', zIndex: 50 },
-  pop: { minWidth: 190, maxWidth: 300, paddingVertical: 22, paddingHorizontal: 26, borderRadius: 22, backgroundColor: '#FFFFFFF2', alignItems: 'center', gap: 6, shadowColor: '#000', shadowOpacity: 0.22, shadowRadius: 24, shadowOffset: { width: 0, height: 8 }, elevation: 12, borderWidth: hair, borderColor: T.line },
-  popTitle: { fontSize: 20, fontWeight: '700', color: T.ink, marginTop: 4 },
-  popSub: { fontSize: 14, color: T.sub, textAlign: 'center' },
-  picks: { borderBottomWidth: hair, borderBottomColor: T.line, backgroundColor: '#FAFAFC' },
-  pick: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 16, paddingVertical: 8 },
-  pickAv: { width: 32, height: 32, borderRadius: 16, alignItems: 'center', justifyContent: 'center' },
-  pickName: { fontSize: 16, color: T.ink, fontWeight: '500' },
-  pickMail: { fontSize: 13, color: T.sub },
+  // send banner
+  sbWrap: { position: 'absolute', left: 0, right: 0, alignItems: 'center', zIndex: 100 },
+  sb: { flexDirection: 'row', alignItems: 'center', minWidth: 240, maxWidth: 420, paddingVertical: 14, paddingLeft: 18, paddingRight: 24, borderRadius: 30, backgroundColor: T.dark, overflow: 'hidden', shadowColor: '#000', shadowOpacity: 0.3, shadowRadius: 18, shadowOffset: { width: 0, height: 6 }, elevation: 10 },
+  sbT: { color: '#E3E3E3', fontSize: 15, fontWeight: '600' }, sbS: { color: '#9AA0A6', fontSize: 13, marginTop: 1 },
+  sbTrack: { position: 'absolute', left: 0, right: 0, bottom: 0, height: 3, backgroundColor: '#ffffff1A', overflow: 'hidden' },
+  sbBar: { width: 120, height: 3, backgroundColor: '#A8C7FA' },
+  // drawer + sheet
+  drawerWrap: { ...StyleSheet.absoluteFillObject, zIndex: 60 },
+  drawer: { position: 'absolute', left: 0, top: 0, bottom: 0, backgroundColor: '#F6F8FC', borderTopRightRadius: 16, borderBottomRightRadius: 16, overflow: 'hidden' },
+  drawerHead: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 24, height: 64 },
+  drawerLogo: { fontSize: 22, color: '#5F6368', fontWeight: '500' },
+  drawerRow: { flexDirection: 'row', alignItems: 'center', height: 56, paddingLeft: 24, paddingRight: 24, marginRight: 12, borderTopRightRadius: 28, borderBottomRightRadius: 28 },
+  drawerLabel: { flex: 1, fontSize: 15, color: T.ink, fontWeight: '500' }, drawerCount: { fontSize: 13, color: T.sub },
+  sheetScrim: { flex: 1, backgroundColor: '#00000066', alignItems: 'center', justifyContent: 'flex-start', paddingTop: 70, paddingHorizontal: 16 },
+  sheet: { width: '100%', maxWidth: 420, backgroundColor: '#EDF2FA', borderRadius: 28, padding: 20 },
+  // banner
   banner: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 14, paddingVertical: 9 },
   bannerText: { flex: 1, fontSize: 13 }, bannerBtn: { color: T.tint, fontWeight: '600', fontSize: 14, marginRight: 8 },
-  bigTitle: { fontSize: 34, fontWeight: '700', color: T.ink }, acct: { color: T.sub, fontSize: 14, marginTop: 2 },
-  group: { marginHorizontal: 16, backgroundColor: '#fff', borderRadius: 12, overflow: 'hidden', marginTop: 8 },
-  boxRow: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 14, paddingVertical: 12 },
-  boxName: { flex: 1, fontSize: 17, color: T.text }, boxCount: { color: T.sub, fontSize: 17 },
-  bigTitle2: { fontSize: 32, fontWeight: '700', color: T.ink, paddingHorizontal: 10, marginBottom: 6 },
-  search: { flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: T.fill, borderRadius: 10, marginHorizontal: 6, paddingHorizontal: 9, height: 36 },
-  searchInput: { flex: 1, fontSize: 17, color: T.text, paddingVertical: 0 },
-  row: { flexDirection: 'row', paddingVertical: 10, paddingRight: 14 },
-  dotCol: { width: 34, alignItems: 'center', paddingTop: 5 }, dot: { width: 11, height: 11, borderRadius: 6, backgroundColor: T.tint },
-  from: { fontSize: 17, fontWeight: '600', color: T.ink, flexShrink: 1 }, cnt: { fontSize: 14, color: T.faint },
-  when: { fontSize: 15, color: T.faint }, subj: { fontSize: 15, color: T.text, marginTop: 1 }, snip: { fontSize: 15, color: T.sub, marginTop: 1, lineHeight: 20 },
+  // list
+  pill: { flexDirection: 'row', alignItems: 'center', backgroundColor: T.pill, borderRadius: 28, height: 52, paddingLeft: 4 },
+  pillInput: { outlineWidth: 0, outlineStyle: 'none', flex: 1, fontSize: 17, color: T.ink, paddingVertical: 0, marginLeft: 2 },
+  boxLabel: { fontSize: 12, color: T.sub, fontWeight: '500', paddingHorizontal: 16, paddingTop: 10, paddingBottom: 6 },
+  row: { flexDirection: 'row', paddingVertical: 11, paddingLeft: 16, paddingRight: 16 },
+  from: { fontSize: 16, flexShrink: 1 }, cnt: { fontSize: 13, color: T.faint },
+  when: { fontSize: 12, color: T.faint, marginLeft: 8 },
+  subj: { fontSize: 14.5, marginTop: 1 }, snip: { fontSize: 14, color: T.faint, marginTop: 1 },
   empty: { color: T.sub, textAlign: 'center', fontSize: 15, lineHeight: 21 },
-  convBar: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 8, borderBottomWidth: hair, borderBottomColor: T.line, minHeight: 52 },
-  convTitle: { fontSize: 22, fontWeight: '700', color: T.ink, marginBottom: 14 },
+  fab: { position: 'absolute', right: 16, height: 56, borderRadius: 16, backgroundColor: T.chip, flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 20, shadowColor: '#000', shadowOpacity: 0.25, shadowRadius: 8, shadowOffset: { width: 0, height: 3 }, elevation: 6 },
+  fabT: { fontSize: 15, fontWeight: '600', color: T.chipInk },
+  // conversation
+  convBar: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 4, minHeight: 56 },
+  convTitle: { flex: 1, fontSize: 22, lineHeight: 29, color: T.ink, paddingTop: 8, paddingRight: 4 },
+  chipRow: { flexDirection: 'row', marginTop: 2, marginBottom: 8 },
+  chipLbl: { backgroundColor: '#EDEDED', borderRadius: 8, paddingHorizontal: 9, paddingVertical: 4 }, chipLblT: { fontSize: 12, color: T.sub },
   msg: { paddingVertical: 14, borderTopWidth: hair, borderTopColor: T.line },
-  avatar: { width: 38, height: 38, borderRadius: 19, alignItems: 'center', justifyContent: 'center' }, avatarT: { color: '#fff', fontWeight: '600', fontSize: 17 },
-  msgFrom: { fontSize: 16, fontWeight: '600', color: T.ink }, msgTo: { fontSize: 14, color: T.sub, marginTop: 1 }, msgDate: { fontSize: 13, color: T.faint, marginLeft: 8 },
-  body: { fontSize: 16, lineHeight: 23, color: T.text },
-  att: { flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: T.group, borderRadius: 10, padding: 10, marginTop: 8 },
-  actions: { flexDirection: 'row', justifyContent: 'space-around', paddingTop: 6, borderTopWidth: hair, borderTopColor: T.line, backgroundColor: T.bg },
-  compBar: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 16, paddingVertical: 14, borderBottomWidth: hair, borderBottomColor: T.line },
-  sendBtn: { width: 32, height: 32, borderRadius: 16, backgroundColor: T.tint, alignItems: 'center', justifyContent: 'center' },
-  field: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16, minHeight: 46, borderBottomWidth: hair, borderBottomColor: T.line },
-  fieldL: { width: 64, color: T.sub, fontSize: 16 }, input: { fontSize: 16, color: T.text, paddingVertical: 10 },
-  compBody: { fontSize: 17, color: T.text, minHeight: 300, padding: 16, lineHeight: 24 },
+  msgFrom: { fontSize: 15, fontWeight: '700', color: T.ink }, msgTo: { fontSize: 13, color: T.faint, marginTop: 1 }, msgDate: { fontSize: 12, color: T.faint, marginLeft: 8 },
+  details: { backgroundColor: T.read, borderRadius: 12, padding: 12, marginBottom: 10, gap: 3 }, detL: { fontSize: 13, color: T.faint }, detV: { color: T.ink },
+  body: { fontSize: 15, lineHeight: 22, color: T.text },
+  att: { flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: T.read, borderRadius: 12, padding: 12, marginTop: 8, borderWidth: hair, borderColor: T.line },
+  replyRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 14, paddingTop: 16, borderTopWidth: hair, borderTopColor: T.line },
+  outBtn: { flexDirection: 'row', alignItems: 'center', gap: 8, height: 40, paddingHorizontal: 18, borderRadius: 20, borderWidth: 1, borderColor: T.outline },
+  outBtnT: { fontSize: 14, fontWeight: '500', color: T.sub },
+  // compose
+  compBar: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 4, paddingBottom: 4 },
+  field: { flexDirection: 'row', alignItems: 'center', paddingLeft: 16, paddingRight: 4, minHeight: 52, borderBottomWidth: hair, borderBottomColor: T.line },
+  fieldL: { width: 52, color: T.faint, fontSize: 15 }, input: { outlineWidth: 0, outlineStyle: 'none', flex: 1, fontSize: 16, color: T.text, paddingVertical: 12 },
+  picks: { borderBottomWidth: hair, borderBottomColor: T.line, backgroundColor: T.bg },
+  pick: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 16, paddingVertical: 8 },
+  pickName: { fontSize: 15, color: T.ink, fontWeight: '500' }, pickMail: { fontSize: 13, color: T.faint },
+  compBody: { outlineWidth: 0, outlineStyle: 'none', fontSize: 16, color: T.text, minHeight: 320, padding: 16, lineHeight: 23 },
 });

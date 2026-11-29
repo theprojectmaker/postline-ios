@@ -1,39 +1,42 @@
-// Postline — your Gmail, through the locked network. Layout: iPad = sidebar + list + conversation; iPhone = stacked screens.
+// Postline — your Gmail, through the locked network, laid out like the Gmail app.
+// iPad: list on the left, conversation on the right. iPhone: list, then the conversation. The menu (☰) opens the drawer.
 import React, { useCallback, useEffect, useState } from 'react';
-import { BackHandler, StatusBar, Text, View, useWindowDimensions } from 'react-native';
+import { BackHandler, StatusBar, View, Text, useWindowDimensions } from 'react-native';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import * as Updates from 'expo-updates';
 import * as Notifications from 'expo-notifications';
 import { AppState } from 'react-native';
 import { MailProvider } from './src/store';
-import { Banner, BOXES, Compose, Conversation, Mailboxes, SendPopup, ThreadList } from './src/views';
-import { T, WIDE, SIDEBAR, LISTW, hair } from './src/theme';
+import { AccountSheet, Banner, Compose, Conversation, Drawer, SendBanner, ThreadList } from './src/views';
+import { T, WIDE, LISTW, hair } from './src/theme';
 
 function Shell() {
   const { width } = useWindowDimensions();
   const wide = width >= WIDE;
   const [box, setBox] = useState('inbox');
-  const [screen, setScreen] = useState('list'); // narrow only: 'boxes' | 'list'
   const [openId, setOpenId] = useState(null);
   const [draft, setDraft] = useState(null);
+  const [drawer, setDrawer] = useState(false);
+  const [account, setAccount] = useState(false);
   const compose = useCallback((d) => setDraft(d || {}), []);
   // tapping a new-mail notification opens that conversation
   useEffect(() => {
-    const open = (r) => { const d = r && r.notification && r.notification.request.content.data; if (d && d.kind === 'mail' && d.id) { setBox('inbox'); setScreen('list'); setOpenId(d.id); } };
+    const open = (r) => { const d = r && r.notification && r.notification.request.content.data; if (d && d.kind === 'mail' && d.id) { setBox('inbox'); setOpenId(d.id); } };
     Notifications.getLastNotificationResponseAsync().then(open).catch(() => {});
     const sub = Notifications.addNotificationResponseReceivedListener(open);
     return () => sub.remove();
   }, []);
-  const pickBox = (k) => { setBox(k); setOpenId(null); setScreen('list'); };
+  const pickBox = (k) => { setBox(k); setOpenId(null); };
 
   useEffect(() => { // Android back (harmless on iOS)
-    const h = BackHandler.addEventListener('hardwareBackPress', () => { if (openId) { setOpenId(null); return true; } if (screen === 'list' && !wide) { setScreen('boxes'); return true; } return false; });
+    const h = BackHandler.addEventListener('hardwareBackPress', () => { if (drawer) { setDrawer(false); return true; } if (openId) { setOpenId(null); return true; } return false; });
     return () => h.remove();
-  }, [openId, screen, wide]);
+  }, [openId, drawer]);
 
-  const list = <ThreadList box={box} openId={openId} onOpen={setOpenId} onBack={() => setScreen('boxes')} onCompose={compose} wide={wide} />;
-  const conv = openId ? <Conversation key={openId} id={openId} wide={wide} onBack={() => setOpenId(null)} onGone={() => { if (!wide) setOpenId(null); else setOpenId(null); }} onCompose={compose} />
-    : <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: T.group }}><Text style={{ color: T.faint, fontSize: 20 }}>No Message Selected</Text></View>;
+  const list = <ThreadList box={box} openId={openId} onOpen={setOpenId} onMenu={() => setDrawer(true)} onAvatar={() => setAccount(true)} onCompose={compose} wide={wide} />;
+  const conv = openId ? <Conversation key={openId} id={openId} wide={wide} onBack={() => setOpenId(null)} onGone={() => setOpenId(null)} onCompose={compose} />
+    : <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: T.bg }}><MaterialCommunityIcons name="gmail" size={56} color="#DADCE0" /><Text style={{ color: T.faint, fontSize: 16, marginTop: 10 }}>No conversation selected</Text></View>;
 
   return (
     <View style={{ flex: 1, backgroundColor: T.bg }}>
@@ -41,12 +44,13 @@ function Shell() {
       <Banner />
       {wide ? (
         <View style={{ flex: 1, flexDirection: 'row' }}>
-          <View style={{ width: SIDEBAR, borderRightWidth: hair, borderRightColor: T.line }}><Mailboxes box={box} setBox={pickBox} wide /></View>
           <View style={{ width: LISTW, borderRightWidth: hair, borderRightColor: T.line }}>{list}</View>
           <View style={{ flex: 1 }}>{conv}</View>
         </View>
-      ) : openId ? conv : screen === 'boxes' ? <Mailboxes box={box} setBox={pickBox} wide={false} /> : list}
-      <SendPopup />
+      ) : openId ? conv : list}
+      <Drawer open={drawer} onClose={() => setDrawer(false)} box={box} setBox={pickBox} />
+      <AccountSheet open={account} onClose={() => setAccount(false)} />
+      <SendBanner />
       {draft && <Compose key={JSON.stringify(draft).length + (draft.threadId || '')} draft={draft} onClose={() => setDraft(null)} />}
     </View>
   );
