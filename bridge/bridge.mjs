@@ -19,7 +19,23 @@ if (!fs.existsSync(cfg.ck.pemPath)) { console.error('CloudKit key not found at '
 import('node:net').then(({ default: net }) => net.createServer().on('error', () => { console.error('Another Postline bridge is already running.'); process.exit(3); }).listen(Number(process.env.PL_LOCK_PORT) || 8793, '127.0.0.1')).catch(() => {});
 const ck = makeCk(cfg.ck);
 let mail, account = '';
+const SIM = !!process.env.PL_SIMULATE_SIGNOUT; // test switch: behaves as if Gmail had signed us out
+async function needSignIn() {
+  log('Google refused the saved login - alerting the user, then stopping (a new sign-in is needed)');
+  try {
+    await adoptTokensForAlert();
+    await sendPush([{ title: SIM ? 'Postline sign-in alert (test only)' : 'Postline needs a sign-in', body: SIM ? 'This is a test of the alert. Nothing is wrong.' : 'The server lost its Gmail login, so mail is paused. Open Postline for what to do.', data: { kind: 'signin' } }]);
+  } catch (e) { log('alert push failed', String(e.message).slice(0, 100)); }
+  try { await publishState({ needsSignIn: true, online: false }); } catch { /* ignore */ }
+  process.exit(2);
+}
+async function adoptTokensForAlert() { // the push tokens may not be loaded yet when the login fails right at start
+  if (Object.keys(S.push).length) return;
+  const [pu] = await ck.lookup(['pl-push']); const p = ck.jsonOf(pu) || {};
+  for (const t of p.tokens || []) S.push[t] = { at: Date.now() };
+}
 async function startBackend() {
+  if (SIM) { throw Object.assign(new Error('simulated sign-out'), { fatal: true }); }
   if (cfg.backend === 'api') mail = await (await import('./api-backend.mjs')).makeApiBackend(cfg);
   else mail = await (await import('./web-backend.mjs')).makeWebBackend(cfg, log);
   account = (mail.account || '').toLowerCase();
@@ -425,7 +441,7 @@ async function tick(force) {
   } catch (e) {
     log('ERROR', e.message);
     if (/browser has been closed|context or browser|Target page, context|Browser closed|crashed/i.test(e.message)) { log('Chrome is gone - exiting so the watchdog restarts the bridge'); process.exit(4); }
-    if (e.fatal) { log('Google refused the saved login — run: node bridge/auth.mjs'); process.exit(2); }
+    if (e.fatal) await needSignIn();
   } finally { publishing = false; lastTickDone = Date.now(); }
 }
 
@@ -454,7 +470,7 @@ if (!ONCE) {
   lease.keep();
   setInterval(() => { savePushTokens().catch(() => {}); }, 20000);
 }
-await startBackend();
+try { await startBackend(); } catch (e) { if (e.fatal) await needSignIn(); throw e; }
 // hang guard: if no work cycle has finished for 4 minutes the browser is stuck - say where, then exit so the loop starts a fresh one
 if (!ONCE) setInterval(async () => {
   const idle = Date.now() - Math.max(lastTickDone, (mail._progress && mail._progress()) || 0); // no finished cycle AND no browser activity

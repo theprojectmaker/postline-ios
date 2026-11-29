@@ -42,6 +42,7 @@ export function Banner() {
   const { net, online, failed, status, dismissFailed, retryFailed, cfg } = useMail();
   const ins = useSafeAreaInsets();
   const rows = [];
+  if (status && status.needsSignIn) rows.push({ k: 'signin', c: T.red, t: 'The server lost its Gmail login, so mail is paused until it is signed in again.' });
   if (!cfg) rows.push({ k: 'nokey', c: T.red, t: 'This build has no iCloud key. Install the latest TestFlight build.' });
   else if (!net.ok && net.at) rows.push({ k: 'net', c: T.amber, t: 'Can’t reach iCloud right now. Showing saved mail.' });
   else if (status && !online) rows.push({ k: 'pc', c: T.amber, t: 'The Postline server is offline. New mail is paused; anything you send will go out when it’s back.' });
