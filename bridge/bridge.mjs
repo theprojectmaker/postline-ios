@@ -390,7 +390,7 @@ async function savePushTokens() { const j = JSON.stringify(Object.keys(S.push).s
 if (!ONCE) {
   const lease = makeLease(ck, cfg.role, log);
   const tookOver = await lease.acquire();
-  if (tookOver) await adopt();
+  await adopt(); // always: a fresh machine must know which requests were already handled (never re-run an old send)
   lease.keep();
   setInterval(() => { savePushTokens().catch(() => {}); }, 20000);
 }
