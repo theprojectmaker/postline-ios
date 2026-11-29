@@ -186,7 +186,9 @@ export async function makeWebBackend(cfg, log = console.log) {
   };
 
   async function compose({ to, cc, bcc, subject, body }) {
-    await go('#inbox');
+    const h = await page.evaluate(() => location.hash).catch(() => '');
+    const onList = (h === '#inbox' || h === HASH.inbox) && (await page.locator('tr.zA:visible').count().catch(() => 0)) > 0;
+    if (!onList) await go('#inbox');
     await page.locator('div[gh="cb"] div[role="button"], div.T-I.T-I-KE.L3').first().click();
     const dlg = page.locator('div[role="dialog"]').last();
     await dlg.waitFor();
@@ -207,11 +209,12 @@ export async function makeWebBackend(cfg, log = console.log) {
   async function pressSendAndConfirm(sendBtn) {
     at('send');
     await sendBtn.click({ timeout: 10000 });
-    for (let i = 0; i < 44; i++) { // up to ~22 s
-      await sleep(500);
-      if (await page.locator('div[role="alert"]:has-text("Message sent"), span.bAq:has-text("Message sent")').count()) { await sleep(400); return; }
+    const t0 = Date.now();
+    for (let i = 0; i < 110; i++) { // up to ~22 s
+      await sleep(200);
+      if (await page.locator('div[role="alert"]:has-text("Message sent"), span.bAq:has-text("Message sent")').count()) { await sleep(150); return; }
       const open = await page.locator('div[aria-label="Message Body"]:visible, div[role="textbox"][g_editable="true"]:visible').count();
-      if (!open && i >= 2) { await sleep(600); return; }
+      if (!open && Date.now() - t0 > 900) { await sleep(250); return; }
       const err = await page.locator('div[role="alertdialog"], div.Kj-JD:has-text("couldn")').first().innerText().catch(() => '');
       if (/couldn|not found|invalid|can.?t send|error/i.test(err)) { await page.keyboard.press('Escape').catch(() => {}); throw new Error('Gmail refused to send: ' + err.split('\n')[0].slice(0, 100)); }
     }
@@ -269,11 +272,14 @@ export async function makeWebBackend(cfg, log = console.log) {
     await p.goto(BASE + HASH.inbox, { waitUntil: 'domcontentloaded' }).catch(() => {});
     return rows.map((r) => rowToSummary(r, slug === 'sent' ? 'sent' : slug));
   }
+  let watchN = 0;
   async function watchOnce() {
     const p = await ensureWatch();
     if (!/search\/in%3Ainbox$/.test(await p.evaluate(() => location.hash).catch(() => ''))) { await p.goto(BASE + HASH.inbox, { waitUntil: 'domcontentloaded' }); await sleep(2500); }
-    await p.locator('div[role="button"][aria-label="Refresh"]:visible, div[role="button"][data-tooltip="Refresh"]:visible').first().click({ timeout: 4000 }).catch(() => {});
-    await sleep(1100);
+    if (watchN++ % 4 === 0) {
+      await p.locator('div[role="button"][aria-label="Refresh"]:visible, div[role="button"][data-tooltip="Refresh"]:visible').first().click({ timeout: 4000 }).catch(() => {});
+      await sleep(600);
+    }
     return (await readRowsOn(p, Math.min(50, cfg.inboxMax))).map((r) => rowToSummary(r, 'inbox'));
   }
   const ownPart = (b) => String(b || '').split(/\n\nOn .{5,120} wrote:\n/)[0].trimEnd(); // Gmail adds its own quote when replying

@@ -43,6 +43,7 @@ export function MailProvider({ children }) {
   const [pending, setPending] = useState([]);       // requests not yet acknowledged by the bridge [{op, sent}]
   const [failed, setFailed] = useState([]);         // requests the bridge refused [{op, err}]
   const [contacts, setContacts] = useState([]);   // people directory [{e,n,c}] for recipient suggestions
+  const [localSent, setLocalSent] = useState([]);  // stubs for messages Gmail has just confirmed, shown in Sent until the real list has them
   const [sends, setSends] = useState([]);          // messages being sent [{id,to,status:'sending'|'sent'|'failed',err}]
   const [over, setOver] = useState({});             // optimistic overrides {threadId: {unread?,flags?,gone?}}
   const R = useRef({ cver: 0, ver: 0, pending: [], failed: [], busy: false, cfg, handled: {} });
@@ -62,13 +63,18 @@ export function MailProvider({ children }) {
     jget(K.ths, []).then((ix) => { const n = [id, ...ix.filter((x) => x !== id)]; n.slice(40).forEach((x) => AsyncStorage.removeItem(K.th + x).catch(() => {})); jset(K.ths, n.slice(0, 40)); }); };
 
   // ---- the refresh cycle: state -> list when its version changed -> flush queued requests
+  const flushing = useRef(false);
   const flush = useCallback(async () => {
+    if (flushing.current) return;
     const todo = R.current.pending.filter((p) => !p.sent);
     if (!todo.length || !canUse(R.current.cfg)) return;
-    await appendOps(R.current.cfg, todo.map((p) => p.op), Object.keys(R.current.handled));
-    const ids = new Set(todo.map((p) => p.op.id));
-    setPending((cur) => cur.map((p) => (ids.has(p.op.id) ? { ...p, sent: true } : p)));
-    setSends((cur) => cur.map((s) => (ids.has(s.id) && s.status === 'sending' ? { ...s, status: 'queued' } : s)));
+    flushing.current = true;
+    try {
+      await appendOps(R.current.cfg, todo.map((p) => p.op), Object.keys(R.current.handled));
+      const ids = new Set(todo.map((p) => p.op.id));
+      setPending((cur) => cur.map((p) => (ids.has(p.op.id) ? { ...p, sent: true } : p)));
+      setSends((cur) => cur.map((s) => (ids.has(s.id) && s.status === 'sending' ? { ...s, status: 'queued' } : s)));
+    } finally { flushing.current = false; }
   }, []);
 
   const refresh = useCallback(async () => {
@@ -90,7 +96,11 @@ export function MailProvider({ children }) {
         }
         // requests the bridge has answered
         const h = st.handled || {};
-        setSends((cur) => cur.map((s) => ((s.status === 'sending' || s.status === 'queued') && h[s.id] ? { ...s, status: h[s.id].ok ? 'sent' : 'failed', err: h[s.id].err } : s)));
+        setSends((cur) => {
+          const fresh = cur.filter((s) => (s.status === 'sending' || s.status === 'queued') && h[s.id] && h[s.id].ok);
+          if (fresh.length) setLocalSent((l) => [...l, ...fresh.map((s) => ({ id: 'local-' + s.id, h: 'local', subject: s.subject || '(no subject)', from: s.to || '', snippet: String(s.body || '').replace(/\s+/g, ' ').slice(0, 100), date: Date.now(), unread: false, n: 1, flags: ['sent'], att: false }))]);
+          return cur.map((s) => ((s.status === 'sending' || s.status === 'queued') && h[s.id] ? { ...s, status: h[s.id].ok ? 'sent' : 'failed', err: h[s.id].err } : s));
+        });
         const done = R.current.pending.filter((p) => h[p.op.id]);
         if (done.length) {
           setPending((cur) => cur.filter((p) => !h[p.op.id]));
@@ -109,9 +119,16 @@ export function MailProvider({ children }) {
 
   useEffect(() => {
     refresh();
-    const t = setInterval(() => { if (AppState.currentState === 'active') refresh(); }, 3500);
+    let stop = false, timer;
+    const loop = async () => { // the small state record is read every ~1.5 s (0.6 s while a request is in flight)
+      if (stop) return;
+      if (AppState.currentState === 'active') await refresh();
+      const busy = R.current.pending.length > 0;
+      timer = setTimeout(loop, busy ? 600 : 1500);
+    };
+    timer = setTimeout(loop, 1500);
     const sub = AppState.addEventListener('change', (s) => { if (s === 'active') refresh(); });
-    return () => { clearInterval(t); sub.remove(); };
+    return () => { stop = true; clearTimeout(timer); sub.remove(); };
   }, [refresh]);
 
   // ---- requests
@@ -119,16 +136,16 @@ export function MailProvider({ children }) {
     const full = { id: uid(), ts: Date.now(), ...op };
     setPending((cur) => [...cur, { op: full, sent: false }]);
     if (optimistic) setOver((o) => ({ ...o, [optimistic.id]: { ...(o[optimistic.id] || {}), ...optimistic.patch } }));
-    setTimeout(refresh, 50); // the refresh cycle flushes the queue
+    setTimeout(() => { flush(); refresh(); }, 30); // upload now, then look for the answer
     return full.id;
-  }, [refresh]);
+  }, [refresh, flush]);
 
   const act = useMemo(() => ({
     markRead: (id, read) => enqueue({ t: 'mark', th: id, read }, { id, patch: { unread: !read } }),
     archive: (id) => enqueue({ t: 'archive', th: id }, { id, patch: { gone: 'archive' } }),
     trash: (id) => enqueue({ t: 'trash', th: id }, { id, patch: { gone: 'trash' } }),
     star: (id, on) => enqueue({ t: 'star', th: id, on }, { id, patch: { star: on } }),
-    send: (m) => { const id = enqueue({ t: 'send', ...m }); setSends((c) => [...c, { id, to: m.to, status: 'sending' }]); return id; },
+    send: (m) => { const id = enqueue({ t: 'send', ...m }); setSends((c) => [...c, { id, to: m.to || m.bcc, subject: m.subject, body: m.body, status: 'sending' }]); return id; },
     syncNow: () => enqueue({ t: 'refresh' }),
   }), [enqueue]);
 
@@ -140,7 +157,7 @@ export function MailProvider({ children }) {
     const want = (list.find((x) => x.id === id) || {}).h;
     if (cached && (!want || cached.h === want)) return cached;
     let asked = false, best = cached;
-    for (let i = 0; i < 25; i++) {
+    for (let i = 0; i < 60; i++) {
       if (signal && signal.aborted) return best;
       try {
         const t = await readThread(R.current.cfg, id);
@@ -148,17 +165,17 @@ export function MailProvider({ children }) {
       } catch (e) { if (best) return best; }
       if (i === 0 && best && best !== cached) { /* stale copy is on screen already */ }
       if (!asked) { asked = true; enqueue({ t: 'open', th: id }); }
-      if (best && i >= 6) { stash(id, best); return best; }
-      await new Promise((r) => setTimeout(r, 2500));
+      if (best && i >= 14) { stash(id, best); return best; }
+      await new Promise((r) => setTimeout(r, 900));
     }
     return best;
   }, [list, enqueue]);
 
   const search = useCallback(async (q, signal) => {
     const id = enqueue({ t: 'search', q });
-    for (let i = 0; i < 30; i++) {
+    for (let i = 0; i < 70; i++) {
       if (signal && signal.aborted) return null;
-      await new Promise((r) => setTimeout(r, 2500));
+      await new Promise((r) => setTimeout(r, 1000));
       try {
         const r = await readSearch(R.current.cfg, id);
         if (r) return r;
@@ -189,8 +206,8 @@ export function MailProvider({ children }) {
   // ---- people: instant local matches; "search the directory" asks the PC for fresh suggestions and merges them in
   const suggestRemote = useCallback(async (q) => {
     const id = enqueue({ t: 'suggest', q });
-    for (let i = 0; i < 14; i++) {
-      await new Promise((r) => setTimeout(r, 2000));
+    for (let i = 0; i < 35; i++) {
+      await new Promise((r) => setTimeout(r, 800));
       try {
         const rows = await readGlobal(R.current.cfg, id);
         if (rows) { setContacts((cur) => { const m = new Map(cur.map((x) => [x.e, x])); rows.forEach((r) => m.set(r.e, { ...(m.get(r.e) || { c: 0 }), ...r })); const out = [...m.values()]; jset(K.contacts, { ver: R.current.cver, items: out }); return out; }); return rows; }
@@ -200,12 +217,12 @@ export function MailProvider({ children }) {
   }, [enqueue]);
 
   // ---- derived view of the list (optimistic overrides applied)
-  const visible = useMemo(() => list.map((t) => {
+  const visible = useMemo(() => [...localSent.filter((l) => Date.now() - l.date < 120000 && !list.some((t) => (t.flags || []).includes('sent') && t.subject === l.subject && t.date >= l.date - 180000)), ...list].map((t) => {
     const o = over[t.id]; if (!o) return t;
     const flags = o.star === undefined ? t.flags : (o.star ? [...new Set([...(t.flags || []), 'star'])] : (t.flags || []).filter((f) => f !== 'star'));
     const fl = o.gone === 'archive' ? flags.filter((f) => f !== 'inbox') : flags;
     return { ...t, unread: o.unread === undefined ? t.unread : o.unread, flags: fl, trashed: o.gone === 'trash' };
-  }).filter((t) => !t.trashed), [list, over]);
+  }).filter((t) => !t.trashed), [list, over, localSent]);
 
   const online = demo.isDemo() || !!(status && ago(status.ts) < 150000);
   const value = { contacts, suggestRemote, sends, clearSend: (id) => setSends((c) => c.filter((s) => s.id !== id)), cfg: cfg || (demo.isDemo() ? { demo: 1 } : null), list: visible, status, net, online, pending, failed, dismissFailed: (id) => setFailed((c) => c.filter((f) => f.op.id !== id)),

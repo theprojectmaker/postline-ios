@@ -59,10 +59,13 @@ async function detailRecord(id) {
 
 let lastTickDone = Date.now();
 let publishing = false, pendingForce = false, lastPublish = 0, info = { unread: 0 };
-async function publishState(extra = {}) {
+function stateItem(extra = {}) {
   const handled = Object.fromEntries(Object.entries(S.done).sort((a, b) => b[1].ts - a[1].ts).slice(0, 100).map(([k, v]) => [k, { ok: v.ok, err: v.err, ts: v.ts, ...(v.res || {}) }]));
   const body = { ts: Date.now(), online: true, src: cfg.role, account, ver: S.ver, parts: S.parts, cver: S.cver, cparts: S.cparts, ccount: Object.keys(S.contacts).length, crawlLeft: S.crawl.q.length, unread: info.unread, handled, ...extra };
-  await ck.save([{ name: 'pl-state', json: ck.pack(body), ver: Date.now() }]);
+  return { name: 'pl-state', json: ck.pack(body), ver: Date.now() };
+}
+async function publishState(extra = {}) {
+  await ck.save([stateItem(extra)]);
   lastPublish = Date.now();
 }
 
@@ -256,31 +259,50 @@ async function publishListNow() {
   const run = listChain.then(async () => {
     const list = Object.values(S.sums).sort((a, b) => b.date - a.date);
     const json = ck.pack(list), ver = Date.now(), parts = Math.max(1, Math.ceil(json.length / PART));
-    await ck.save(Array.from({ length: parts }, (_, i) => ({ name: `pl-list-${i}`, json: json.slice(i * PART, (i + 1) * PART), ver })));
-    S.ver = ver; S.parts = parts; save(); await publishState();
+    const old = [S.ver, S.parts]; S.ver = ver; S.parts = parts;
+    try { await ck.save([...Array.from({ length: parts }, (_, i) => ({ name: `pl-list-${i}`, json: json.slice(i * PART, (i + 1) * PART), ver })), stateItem()]); }
+    catch (e) { [S.ver, S.parts] = old; throw e; }
+    lastPublish = Date.now(); save();
   });
   listChain = run.catch(() => {});
   return run;
+}
+// the full text of a just-arrived conversation is written right after its list line, so opening it does not wait for the next sync
+let prefetching = false;
+async function prefetch(ids) {
+  if (prefetching || !ids.length) return;
+  prefetching = true;
+  try {
+    for (const id of ids) {
+      const t0 = Date.now(); const r = await detailRecord(id);
+      await ck.save([r.item]);
+      S.threads[id] = r.summary.h; S.written[id] = 1; harvest(r.summary.from);
+      log(`live: conversation ${id.slice(-6)} ready in ${Date.now() - t0} ms`);
+    }
+    save();
+  } catch (e) { log('prefetch', String(e.message).split('\n')[0].slice(0, 90)); }
+  finally { prefetching = false; }
 }
 async function watchLoop() {
   if (!mail.watch) return;
   let last = null;
   for (;;) {
-    await sleep(1200);
+    await sleep(300);
     if (fs.existsSync(path.join(here, 'PAUSE'))) { await sleep(5000); continue; }
     try {
       const rows = await mail.watch();
       if (!rows.length) continue;
       const sig = rows.map((r) => r.id + ':' + r.h).join('|');
       if (last !== null && sig !== last) {
-        let changed = 0;
+        let changed = 0; const fresh = [];
         for (const r of rows) {
           const prev = S.sums[r.id];
           if (prev && prev.h === r.h) continue;
+          if (r.unread && (!prev || (prev.n || 1) !== (r.n || 1))) fresh.push(r.id);
           S.sums[r.id] = { ...(prev || {}), ...r, flags: [...new Set([...(r.flags || []), ...((prev && prev.flags) || [])])], n: Math.max(r.n || 1, (prev && prev.n) || 1) };
           harvest(r.from); changed++;
         }
-        if (changed) { info.unread = rows.filter((r) => r.unread).length; await notifyNew(); await publishListNow(); log(`live: ${changed} inbox change(s) published`); }
+        if (changed) { info.unread = rows.filter((r) => r.unread).length; notifyNew().catch((e) => log('push failed', e.message)); await publishListNow(); log(`live: ${changed} inbox change(s) published`); prefetch(fresh.slice(0, 3)); }
       }
       last = sig;
     } catch (e) {
@@ -302,22 +324,29 @@ const mergeRows = (rows) => {
   }
   return changed;
 };
+let sentRefreshing = false;
+async function refreshSent() {
+  if (sentRefreshing || !mail.quick) return;
+  sentRefreshing = true;
+  try {
+    for (let a = 0; a < 4; a++) { // Gmail's Sent list updates a moment after the send: look again until the new message is in it
+      const n = mergeRows(await mail.quick('sent'));
+      if (n) { await publishListNow(); log('live: sent folder refreshed'); break; }
+      await sleep(1500);
+    }
+  } catch (e) { log('sent refresh', String(e.message).split('\n')[0].slice(0, 90)); }
+  finally { sentRefreshing = false; }
+}
 async function opsLoop() {
   for (;;) {
-    await sleep(1500);
+    await sleep(500);
     if (opsBusy || fs.existsSync(path.join(here, 'PAUSE'))) continue;
     opsBusy = true;
     try {
       const r = await processOps();
       if (r.mail) syncNeeded = true;
       if (r.want && r.want.length) wantQueue.push(...r.want);
-      if (r.sent && mail.quick) {
-        for (let a = 0; a < 4; a++) { // Gmail's Sent list updates a moment after the send: look again until the new message is in it
-          const n = mergeRows(await mail.quick('sent'));
-          if (n) { await publishListNow(); log('live: sent folder refreshed'); break; }
-          await sleep(2500);
-        }
-      }
+      if (r.sent) refreshSent();
     } catch (e) {
       log('ops loop', String(e.message).split('\n')[0].slice(0, 100));
       if (/browser has been closed|context or browser|Target page, context/i.test(e.message)) process.exit(4);

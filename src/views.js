@@ -166,9 +166,10 @@ function Row({ t, selected, onOpen }) {
   const star = (t.flags || []).includes('star');
   const sentBox = (t.flags || []).includes('sent') && !(t.flags || []).includes('inbox');
   const u = !!t.unread;
+  const stub = String(t.id).startsWith('local-'); // a message Gmail just confirmed; the real copy replaces it in a moment
   return (
-    <SwipeRow onArchive={() => act.archive(t.id)}>
-    <Pressable onPress={press(() => onOpen(t.id))} style={({ pressed }) => [st.row, { backgroundColor: selected ? T.tintSoft : u ? T.bg : T.read }, pressed && !selected && { backgroundColor: '#E8EDF5' }]}>
+    <SwipeRow onArchive={() => { if (!stub) act.archive(t.id); }}>
+    <Pressable onPress={press(() => { if (!stub) onOpen(t.id); })} style={({ pressed }) => [st.row, { backgroundColor: selected ? T.tintSoft : u ? T.bg : T.read }, pressed && !selected && { backgroundColor: '#E8EDF5' }]}>
       <Avatar who={t.from} />
       <View style={{ flex: 1, marginLeft: 14 }}>
         <View style={{ flexDirection: 'row', alignItems: 'baseline' }}>
@@ -183,7 +184,7 @@ function Row({ t, selected, onOpen }) {
             <Text numberOfLines={1} style={st.snip}>{t.snippet}</Text>
           </View>
           <View style={{ alignItems: 'center', marginLeft: 8, marginTop: -2 }}>
-            <Pressable onPress={press(() => act.star(t.id, !star))} hitSlop={10}>
+            <Pressable onPress={press(() => { if (!stub) act.star(t.id, !star); })} hitSlop={10}>
               <Icon name={star ? 'star' : 'star-border'} size={22} color={star ? T.star : T.outline} />
             </Pressable>
           </View>
