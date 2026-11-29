@@ -145,18 +145,19 @@ export function MailProvider({ children }) {
     archive: (id) => enqueue({ t: 'archive', th: id }, { id, patch: { gone: 'archive' } }),
     trash: (id) => enqueue({ t: 'trash', th: id }, { id, patch: { gone: 'trash' } }),
     star: (id, on) => enqueue({ t: 'star', th: id, on }, { id, patch: { star: on } }),
-    send: (m) => { const id = enqueue({ t: 'send', ...m }); setSends((c) => [...c, { id, to: m.to || m.bcc, subject: m.subject, body: m.body, status: 'sending' }]); return id; },
+    send: (m) => { const id = enqueue({ t: 'send', ...m }); setSends((c) => [...c, { id, to: m.to || m.bcc, subject: m.subject, body: m.body, status: 'sending' }]); if (demo.isDemo()) setTimeout(() => setSends((c) => c.map((x) => (x.id === id ? { ...x, status: 'sent' } : x))), 3500); return id; },
     syncNow: () => enqueue({ t: 'refresh' }),
   }), [enqueue]);
 
   // ---- conversations: cache first, then iCloud; when the bridge has not written it yet, ask for it and wait
   const loadThread = useCallback(async (id, { signal } = {}) => {
-    if (demo.isDemo()) return demo.thread(id);
+    if (demo.isDemo()) { if (/[?&]slow/.test(location.search)) await new Promise((r) => setTimeout(r, 20000)); return demo.thread(id); } // ?slow: preview of the loading screen
     const cached = threads.current[id] || await jget(K.th + id, null);
     if (cached) threads.current[id] = cached;
     const want = (list.find((x) => x.id === id) || {}).h;
     if (cached && (!want || cached.h === want)) return cached;
     let asked = false, best = cached;
+    if (!cached) { asked = true; enqueue({ t: 'open', th: id }); } // ask at once, then watch for the answer
     for (let i = 0; i < 60; i++) {
       if (signal && signal.aborted) return best;
       try {

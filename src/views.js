@@ -25,7 +25,7 @@ function IconBtn({ name, onPress, color = T.sub, disabled, size = 24, label }) {
     </Pressable>
   );
 }
-const connText = (cfg, online, status) => (!cfg ? 'No iCloud key in this build' : online ? 'Connected through iCloud' : status ? 'Your computer’s bridge is offline' : 'Waiting for the bridge');
+const connText = (cfg, online, status) => (!cfg ? 'No iCloud key in this build' : online ? 'Connected through iCloud' : status ? 'The Postline server is offline' : 'Waiting for the bridge');
 const Avatar = ({ who, size = 40 }) => (
   <View style={{ width: size, height: size, borderRadius: size / 2, backgroundColor: avatarColor(parseAddr(who).email), alignItems: 'center', justifyContent: 'center' }}>
     <Text style={{ color: '#fff', fontSize: size * 0.45, fontWeight: '500' }}>{initial(who)}</Text>
@@ -39,8 +39,8 @@ export function Banner() {
   const rows = [];
   if (!cfg) rows.push({ k: 'nokey', c: T.red, t: 'This build has no iCloud key. Install the latest TestFlight build.' });
   else if (!net.ok && net.at) rows.push({ k: 'net', c: T.amber, t: 'Can’t reach iCloud right now. Showing saved mail.' });
-  else if (status && !online) rows.push({ k: 'pc', c: T.amber, t: 'Your computer’s Postline bridge is offline. New mail is paused; anything you send will go out when it’s back.' });
-  else if (!status && net.at && net.ok) rows.push({ k: 'wait', c: T.amber, t: 'Waiting for the Postline bridge on your computer to publish your mail.' });
+  else if (status && !online) rows.push({ k: 'pc', c: T.amber, t: 'The Postline server is offline. New mail is paused; anything you send will go out when it’s back.' });
+  else if (!status && net.at && net.ok) rows.push({ k: 'wait', c: T.amber, t: 'Waiting for the Postline server to publish your mail.' });
   failed.filter((f) => Date.now() - (f.op.ts || 0) < 1800000).forEach((f) => rows.push({ k: f.op.id, c: T.red, t: `${f.op.t === 'send' ? 'Message to ' + (f.op.to || '').slice(0, 30) : 'A change'} failed: ${f.err}`, f }));
   if (!rows.length) return null;
   return (
@@ -235,7 +235,7 @@ export function ThreadList({ box, openId, onOpen, onMenu, onAvatar, onCompose, w
         {!!q.trim() && (
           <Pressable onPress={runRemote} style={{ paddingVertical: 10, paddingHorizontal: 8 }}>
             <Text style={{ color: T.tint, fontSize: 14 }}>
-              {remote && remote.q === q.trim() ? (remote.items === null ? 'Searching all of Gmail…' : remote.err ? `Search failed: ${remote.err}` : remote.timeout ? 'No answer from your computer — tap to retry' : `Gmail search: ${remote.items.length} result${remote.items.length === 1 ? '' : 's'}`) : 'Search all of Gmail for “' + q.trim() + '”'}
+              {remote && remote.q === q.trim() ? (remote.items === null ? 'Searching all of Gmail…' : remote.err ? `Search failed: ${remote.err}` : remote.timeout ? 'No answer from the server — tap to retry' : `Gmail search: ${remote.items.length} result${remote.items.length === 1 ? '' : 's'}`) : 'Search all of Gmail for “' + q.trim() + '”'}
             </Text>
           </Pressable>
         )}
@@ -247,7 +247,7 @@ export function ThreadList({ box, openId, onOpen, onMenu, onAvatar, onCompose, w
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={async () => { setRefreshing(true); await refresh(); setRefreshing(false); }} />}
         ListEmptyComponent={<View style={{ padding: 40, alignItems: 'center' }}>
           {!cfg ? <Text style={st.empty}>This build has no iCloud key.</Text>
-            : net.busy && !list.length ? <ActivityIndicator /> : <Text style={st.empty}>{q ? 'No matches' : list.length ? `Nothing in ${def.name}` : 'Your mail will appear here once your computer’s bridge has synced.'}</Text>}
+            : net.busy && !list.length ? <ActivityIndicator /> : <Text style={st.empty}>{q ? 'No matches' : list.length ? `Nothing in ${def.name}` : 'Your mail will appear here once the server has synced.'}</Text>}
         </View>}
         contentContainerStyle={{ paddingBottom: ins.bottom + 96 }}
       />
@@ -310,6 +310,28 @@ function Message({ m, open, toggle, me, onReply }) {
   );
 }
 
+function Skeleton({ sum }) {
+  const pulse = useRef(new Animated.Value(0.45)).current;
+  useEffect(() => {
+    const a = Animated.loop(Animated.sequence([Animated.timing(pulse, { toValue: 1, duration: 700, easing: Easing.inOut(Easing.quad), useNativeDriver: true }), Animated.timing(pulse, { toValue: 0.45, duration: 700, easing: Easing.inOut(Easing.quad), useNativeDriver: true })]));
+    a.start(); return () => a.stop();
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  const bar = (w, h = 12, mt = 10) => <Animated.View style={{ width: w, height: h, borderRadius: 6, backgroundColor: '#E3E3E3', marginTop: mt, opacity: pulse }} />;
+  return (
+    <View style={st.msg}>
+      <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+        {sum ? <Avatar who={sum.from} /> : <Animated.View style={{ width: 40, height: 40, borderRadius: 20, backgroundColor: '#E3E3E3', opacity: pulse }} />}
+        <View style={{ flex: 1, marginLeft: 14 }}>
+          {sum ? <Text style={st.msgFrom} numberOfLines={1}>{senderName(sum.from)}</Text> : bar('40%', 14, 0)}
+          <Text style={st.msgTo} numberOfLines={1}>to me</Text>
+        </View>
+      </View>
+      {sum && !!sum.snippet ? <Text style={[st.body, { marginTop: 14, color: T.faint }]} numberOfLines={3}>{sum.snippet}</Text> : null}
+      {bar('92%', 12, 16)}{bar('86%')}{bar('64%')}
+    </View>
+  );
+}
+
 export function Conversation({ id, onBack, onCompose, wide, onGone }) {
   const { list, loadThread, act, status } = useMail();
   const ins = useSafeAreaInsets();
@@ -362,8 +384,8 @@ export function Conversation({ id, onBack, onCompose, wide, onGone }) {
           <IconBtn name={star ? 'star' : 'star-border'} color={star ? T.star : T.outline} onPress={() => act.star(id, !star)} label="Star" />
         </View>
         {inInbox && <View style={st.chipRow}><View style={st.chipLbl}><Text style={st.chipLblT}>Inbox</Text></View></View>}
-        {loading && !msgs.length && <View style={{ padding: 30, alignItems: 'center' }}><ActivityIndicator /><Text style={{ color: T.sub, marginTop: 10 }}>Fetching from your computer…</Text></View>}
-        {!loading && !msgs.length && <Text style={st.empty}>This conversation isn’t available yet. Check that your computer’s bridge is running.</Text>}
+        {loading && !msgs.length && <Skeleton sum={sum} />}
+        {!loading && !msgs.length && <Text style={st.empty}>This conversation isn’t available yet. Pull down in the list to refresh, or try again in a moment.</Text>}
         {msgs.map((m) => <Message key={m.id} m={m} me={me} open={!!openIds[m.id]} toggle={() => setOpenIds((o) => ({ ...o, [m.id]: !o[m.id] }))} onReply={() => replyTo(false)} />)}
         {!!msgs.length && (
           <View style={st.replyRow}>
@@ -384,6 +406,8 @@ export function SendBanner() {
   const slide = useRef(new Animated.Value(0)).current;   // 0 hidden, 1 shown
   const spin = useRef(new Animated.Value(0)).current;
   const bar = useRef(new Animated.Value(0)).current;
+  const check = useRef(new Animated.Value(0)).current;
+  const ring = useRef(new Animated.Value(0)).current;
   const active = sends.filter((s) => s.status === 'sending' || s.status === 'queued');
   const failed = sends.filter((s) => s.status === 'failed');
   const done = sends.filter((s) => s.status === 'sent');
@@ -403,10 +427,15 @@ export function SendBanner() {
     return () => { a.stop(); b.stop(); };
   }, [phase]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { // finished results stay a moment, then leave
-    if (phase === 'sent') Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+    if (phase === 'sent') {
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+      check.setValue(0); ring.setValue(0);
+      Animated.spring(check, { toValue: 1, friction: 3.5, tension: 170, useNativeDriver: true }).start();
+      Animated.timing(ring, { toValue: 1, duration: 650, easing: Easing.out(Easing.quad), useNativeDriver: true }).start();
+    }
     if (phase !== 'sent' && phase !== 'failed') return undefined;
     const ids = (phase === 'sent' ? done : failed).map((s) => s.id);
-    const t = setTimeout(() => ids.forEach(clearSend), phase === 'failed' ? 4500 : 2200);
+    const t = setTimeout(() => ids.forEach(clearSend), phase === 'failed' ? 4500 : 2800);
     return () => clearTimeout(t);
   }, [phase, done.length, failed.length]); // eslint-disable-line react-hooks/exhaustive-deps
   const cur = shown.current;
@@ -415,14 +444,18 @@ export function SendBanner() {
   const first = (cur.active[0] || cur.failed[0] || cur.done[0]) || {};
   const who = (first.to || first.bcc || '').split(',')[0].replace(/<.*>/, '').trim();
   const n = cur.active.length;
-  const title = cur.phase === 'sending' ? (n > 1 ? `Sending ${n} messages…` : 'Sending…') : cur.phase === 'sent' ? 'Message sent' : 'Couldn’t send message';
-  const sub = cur.phase === 'sending' ? (!online ? 'Waiting for your computer…' : n === 1 && who ? 'To ' + who : '') : cur.phase === 'failed' ? 'See the notice below to retry' : (who ? 'To ' + who : '');
+  const title = cur.phase === 'sending' ? (n > 1 ? `Sending ${n} messages…` : 'Sending…') : cur.phase === 'sent' ? 'Send done' : 'Couldn’t send message';
+  const sub = cur.phase === 'sending' ? (!online ? 'Waiting for the server…' : n === 1 && who ? 'To ' + who : '') : cur.phase === 'failed' ? 'See the notice below to retry' : (who ? 'To ' + who : '');
   return (
     <View pointerEvents="none" style={[st.sbWrap, { top: ins.top + 8 }]}>
-      <Animated.View style={[st.sb, { opacity: slide, transform: [{ translateY: slide.interpolate({ inputRange: [0, 1], outputRange: [-90, 0] }) }, { scale: slide.interpolate({ inputRange: [0, 1], outputRange: [0.92, 1] }) }] }]}>
-        <View style={{ width: 28, alignItems: 'center' }}>
+      <Animated.View style={[st.sb, cur.phase === 'sent' && { backgroundColor: '#1B5E36' }, { opacity: slide, transform: [{ translateY: slide.interpolate({ inputRange: [0, 1], outputRange: [-90, 0] }) }, { scale: slide.interpolate({ inputRange: [0, 1], outputRange: [0.92, 1] }) }] }]}>
+        <View style={{ width: 34, alignItems: 'center' }}>
           {cur.phase === 'sending' ? <Animated.View style={{ transform: [{ rotate: rot }] }}><Icon name="autorenew" size={24} color="#A8C7FA" /></Animated.View>
-            : cur.phase === 'sent' ? <Icon name="check-circle" size={26} color="#6DD58C" /> : <Icon name="error" size={26} color="#F2B8B5" />}
+            : cur.phase === 'sent' ? (<View style={{ width: 34, height: 34, alignItems: 'center', justifyContent: 'center' }}>
+                <Animated.View style={{ position: 'absolute', width: 30, height: 30, borderRadius: 15, borderWidth: 2, borderColor: '#6DD58C', opacity: ring.interpolate({ inputRange: [0, 1], outputRange: [0.7, 0] }), transform: [{ scale: ring.interpolate({ inputRange: [0, 1], outputRange: [1, 2.2] }) }] }} />
+                <Animated.View style={{ transform: [{ scale: check.interpolate({ inputRange: [0, 1], outputRange: [0.2, 1] }) }] }}><Icon name="check-circle" size={32} color="#8FE3AB" /></Animated.View>
+              </View>)
+              : <Icon name="error" size={26} color="#F2B8B5" />}
         </View>
         <View style={{ marginLeft: 12, flexShrink: 1 }}>
           <Text style={st.sbT}>{title}</Text>

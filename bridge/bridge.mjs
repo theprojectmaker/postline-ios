@@ -83,7 +83,7 @@ async function sync(wanted = []) {
   const rankOf = (id) => [...ids.keys()].indexOf(id);
   await pool(changed, 4, async ([id, h]) => {
     const must = wanted.includes(id), nice = S.written[id] || rankOf(id) < cfg.prewarm;
-    if (mail.summaryOf && !must && (!nice || fetchedNow >= 4) && mail.summaryOf(id)) { S.sums[id] = mail.summaryOf(id); S.threads[id] = h; touched = true; return; } // list line is enough until it is opened
+    if (mail.summaryOf && !must && (!nice || fetchedNow >= 8) && mail.summaryOf(id)) { S.sums[id] = mail.summaryOf(id); S.threads[id] = h; touched = true; return; } // list line is enough until it is opened
     fetchedNow++;
     let r;
     try { r = await detailRecord(id); }
@@ -178,7 +178,10 @@ async function execute(op) {
     case 'archive': await mail.archive(op.th); return { mail: true };
     case 'trash': await mail.trash(op.th); return { mail: true };
     case 'star': await mail.star(op.th, !!op.on); return { mail: true };
-    case 'open': return { want: [op.th] };
+    case 'open': { // fetch just this conversation now (the full mailbox read comes later), so it opens in a couple of seconds
+      try { const r = await detailRecord(op.th); await ck.save([r.item]); S.threads[op.th] = r.summary.h; S.written[op.th] = 1; harvest(r.summary.from); return { res: { opened: 1 } }; }
+      catch (e) { if (/browser has been closed|context or browser|Target page, context/i.test(e.message)) throw e; return { want: [op.th] }; } // fall back to the full sync
+    }
     case 'refresh': return { mail: true };
     case 'search': {
       const sums = (await mail.search(String(op.q || ''))).sort((a, b) => b.date - a.date);

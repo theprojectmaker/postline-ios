@@ -54,3 +54,4 @@ scripts/.ops-ids
 scripts/_*
 bridge/launcher.lock
 bridge/bridge-exits.log
+bridge/CLOUD_ONLY
