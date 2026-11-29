@@ -15,6 +15,7 @@ export const BOXES = [
   { key: 'sent', name: 'Sent', icon: 'send', test: (t) => (t.flags || []).includes('sent') },
   { key: 'all', name: 'All mail', icon: 'mail-outline', test: () => true },
 ];
+const topPad = (ins) => (ins.top > 30 ? ins.top - 12 : ins.top) + 6; // status bar is hidden: use the space, but stay clear of the camera island
 const press = (fn) => () => { Haptics.selectionAsync().catch(() => {}); fn(); };
 const Icon = ({ name, size = 24, color = T.sub, style }) => <MaterialIcons name={name} size={size} color={color} style={style} />;
 
@@ -60,27 +61,36 @@ export function Banner() {
 }
 
 // ---------- drawer (the hamburger menu): Gmail logo + mailboxes
-export function Drawer({ open, onClose, box, setBox }) {
-  const { list, status, online, cfg } = useMail();
+export function Drawer({ open, onClose, box, setBox, onSettings }) {
+  const { list, status, online, cfg, act } = useMail();
   const ins = useSafeAreaInsets();
   const { width } = useWindowDimensions();
   const W = Math.min(320, Math.round(width * 0.85));
   const x = useRef(new Animated.Value(0)).current;
-  useEffect(() => {
-    Animated.timing(x, { toValue: open ? 1 : 0, duration: open ? 230 : 190, easing: open ? Easing.out(Easing.cubic) : Easing.in(Easing.cubic), useNativeDriver: true }).start();
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => { // mounted first, THEN animated, with the JS driver: the panel can never end up stuck off-screen
+    if (open) setMounted(true);
+    else if (mounted) Animated.timing(x, { toValue: 0, duration: 170, useNativeDriver: false }).start(() => setMounted(false));
   }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (!mounted || !open) return;
+    x.setValue(0);
+    Animated.timing(x, { toValue: 1, duration: 210, easing: Easing.out(Easing.cubic), useNativeDriver: false }).start();
+    act.diag('drawer shown');
+  }, [mounted]); // eslint-disable-line react-hooks/exhaustive-deps
   const closeRef = useRef(onClose); closeRef.current = onClose;
   const pan = useMemo(() => PanResponder.create({ // swipe the open panel to the left: close
     onMoveShouldSetPanResponderCapture: (_, g) => g.dx < -12 && Math.abs(g.dx) > Math.abs(g.dy) * 1.5,
     onPanResponderRelease: (_, g) => { if (g.dx < -50 || g.vx < -0.6) closeRef.current(); },
   }), []);
+  if (!mounted) return null;
   const unread = status ? status.unread : list.filter((t) => t.unread && (t.flags || []).includes('inbox')).length;
   return (
-    <View style={st.drawerWrap} pointerEvents={open ? 'auto' : 'none'}>
+    <View style={st.drawerWrap}>
       <Animated.View style={[StyleSheet.absoluteFill, { backgroundColor: '#000', opacity: x.interpolate({ inputRange: [0, 1], outputRange: [0, 0.4] }) }]}>
         <Pressable style={{ flex: 1 }} onPress={onClose} />
       </Animated.View>
-      <Animated.View {...pan.panHandlers} style={[st.drawer, { width: W, paddingTop: ins.top + 8, transform: [{ translateX: x.interpolate({ inputRange: [0, 1], outputRange: [-W, 0] }) }] }]}>
+      <Animated.View {...pan.panHandlers} style={[st.drawer, { width: W, paddingTop: topPad(ins), left: x.interpolate({ inputRange: [0, 1], outputRange: [-W, 0] }) }]}>
         <ScrollView contentContainerStyle={{ paddingBottom: 24 }}>
           <View style={st.drawerHead}>
             <MaterialCommunityIcons name="gmail" size={30} color={T.logo} />
@@ -96,6 +106,11 @@ export function Drawer({ open, onClose, box, setBox }) {
               </Pressable>
             );
           })}
+          <View style={{ height: hair, backgroundColor: T.line, marginVertical: 12, marginLeft: 16 }} />
+          <Pressable onPress={press(() => { onClose(); onSettings && onSettings(); })} style={({ pressed }) => [st.drawerRow, pressed && { backgroundColor: '#0000000F' }]}>
+            <Icon name="settings" size={24} color={T.sub} style={{ width: 40 }} />
+            <Text style={st.drawerLabel}>Settings</Text>
+          </Pressable>
           <View style={{ height: hair, backgroundColor: T.line, marginVertical: 12, marginLeft: 16 }} />
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 28 }}>
             <View style={{ width: 9, height: 9, borderRadius: 5, backgroundColor: !cfg ? T.red : online ? T.green : T.amber }} />
@@ -133,9 +148,64 @@ export function AccountSheet({ open, onClose }) {
   );
 }
 
+// ---------- settings: where the mail server runs, connection health, notifications, version
+const fmtDur = (ms) => { const m = Math.floor(ms / 60000); if (m < 1) return 'less than a minute'; if (m < 60) return m + ' min'; const h = Math.floor(m / 60); if (h < 48) return h + ' h ' + (m % 60) + ' min'; return Math.floor(h / 24) + ' days'; };
+function SRow({ icon, title, sub, color = T.sub, right, onPress }) {
+  return (
+    <Pressable disabled={!onPress} onPress={onPress ? press(onPress) : undefined} style={({ pressed }) => [{ flexDirection: 'row', alignItems: 'center', paddingHorizontal: 20, paddingVertical: 14, gap: 16 }, pressed && { backgroundColor: '#0000000F' }]}>
+      <Icon name={icon} size={24} color={color} />
+      <View style={{ flex: 1 }}>
+        <Text style={{ fontSize: 16, color: T.ink }}>{title}</Text>
+        {!!sub && <Text style={{ fontSize: 13, color: T.faint, marginTop: 2 }}>{sub}</Text>}
+      </View>
+      {right}
+    </Pressable>
+  );
+}
+export function SettingsSheet({ open, onClose }) {
+  const { status, online, cfg, refresh, act } = useMail();
+  const ins = useSafeAreaInsets();
+  const [, tick] = useState(0);
+  useEffect(() => { if (!open) return undefined; const t = setInterval(() => tick((n) => n + 1), 1000); return () => clearInterval(t); }, [open]);
+  const where = status && status.where;
+  const place = !status ? 'Not known yet' : where === 'cloud' ? 'Google Cloud server' : where === 'pc' ? 'Your PC' : 'Unknown (the server runs an older version)';
+  const seen = status ? Math.max(0, Math.round((Date.now() - status.ts) / 1000)) : null;
+  const [tested, setTested] = useState(false);
+  return (
+    <Modal visible={open} animationType="slide" presentationStyle="fullScreen" onRequestClose={onClose}>
+      <View style={{ flex: 1, backgroundColor: T.bg }}>
+        <View style={[st.convBar, { paddingTop: topPad(ins) - 2 }]}>
+          <IconBtn name="arrow-back" onPress={onClose} label="Close settings" />
+          <Text style={{ fontSize: 20, color: T.ink, marginLeft: 6 }}>Settings</Text>
+        </View>
+        <ScrollView contentContainerStyle={{ paddingBottom: ins.bottom + 30 }}>
+          <Text style={st.setHead}>Mail server</Text>
+          <SRow icon={where === 'pc' ? 'computer' : 'cloud'} color={online ? T.green : T.amber} title={'Running on: ' + place} sub={!cfg ? 'No iCloud key in this build' : online ? 'Online, connected through iCloud' : status ? 'Not answering right now' : 'Waiting for the first answer'} />
+          {!!(status && status.host) && <SRow icon="dns" title="Machine" sub={status.host + (status.src ? '  ·  ' + (status.src === 'pc' ? 'main copy' : 'backup copy') : '')} />}
+          {!!(status && status.since) && <SRow icon="schedule" title="Running for" sub={fmtDur(Date.now() - status.since)} />}
+          <SRow icon="favorite-border" title="Last heartbeat" sub={seen === null ? 'None yet' : seen + ' s ago'} />
+          <View style={st.setLine} />
+          <Text style={st.setHead}>Notifications</Text>
+          <SRow icon="notifications-none" title="Devices registered" sub={status && status.push !== undefined ? String(status.push) : 'Not known yet'} />
+          <SRow icon="notification-add" title={tested ? 'Test notification sent' : 'Send a test notification'} sub="Arrives in a few seconds if notifications are working" onPress={() => { act.pushTest(); setTested(true); setTimeout(() => setTested(false), 6000); }} />
+          <View style={st.setLine} />
+          <Text style={st.setHead}>Account</Text>
+          <SRow icon="account-circle" title={(status && status.account) || 'Postline'} sub="Your school Gmail" />
+          <View style={st.setLine} />
+          <Text style={st.setHead}>About</Text>
+          <SRow icon="info-outline" title="Interface" sub={UI_REV} />
+          <SRow icon="refresh" title="Refresh now" sub="Ask the server for the latest mail" onPress={() => refresh()} />
+        </ScrollView>
+      </View>
+    </Modal>
+  );
+}
+
 // ---------- thread list
-function SwipeRow({ onArchive, children }) {
+function SwipeRow({ onArchive, bg, children }) {
   const x = useRef(new Animated.Value(0)).current;
+  const [dragging, setDragging] = useState(false);
+  useEffect(() => { const id = x.addListener(({ value }) => setDragging(Math.abs(value) > 2)); return () => x.removeListener(id); }, []); // eslint-disable-line react-hooks/exhaustive-deps
   const w = useRef(360);
   const cb = useRef(onArchive); cb.current = onArchive;
   const back = () => Animated.spring(x, { toValue: 0, useNativeDriver: true, friction: 8, tension: 90 }).start();
@@ -153,11 +223,13 @@ function SwipeRow({ onArchive, children }) {
   }), []); // eslint-disable-line react-hooks/exhaustive-deps
   return (
     <View onLayout={(e) => { w.current = e.nativeEvent.layout.width || 360; }} style={{ overflow: 'hidden' }}>
-      <Animated.View pointerEvents="none" style={[st.swipeBg, { opacity: x.interpolate({ inputRange: [-6, 0, 6], outputRange: [1, 0, 1], extrapolate: 'clamp' }) }]}>
-        <Animated.View style={{ opacity: x.interpolate({ inputRange: [0, 40], outputRange: [0, 1], extrapolate: 'clamp' }) }}><Icon name="archive" size={26} color="#fff" /></Animated.View>
-        <Animated.View style={{ opacity: x.interpolate({ inputRange: [-40, 0], outputRange: [1, 0], extrapolate: 'clamp' }) }}><Icon name="archive" size={26} color="#fff" /></Animated.View>
-      </Animated.View>
-      <Animated.View {...pan.panHandlers} style={{ transform: [{ translateX: x }] }}>{children}</Animated.View>
+      {dragging && (
+        <View pointerEvents="none" style={st.swipeBg}>
+          <Animated.View style={{ opacity: x.interpolate({ inputRange: [0, 40], outputRange: [0, 1], extrapolate: 'clamp' }) }}><Icon name="archive" size={26} color="#fff" /></Animated.View>
+          <Animated.View style={{ opacity: x.interpolate({ inputRange: [-40, 0], outputRange: [1, 0], extrapolate: 'clamp' }) }}><Icon name="archive" size={26} color="#fff" /></Animated.View>
+        </View>
+      )}
+      <Animated.View {...pan.panHandlers} style={{ backgroundColor: bg, transform: [{ translateX: x }] }}>{children}</Animated.View>
     </View>
   );
 }
@@ -169,7 +241,7 @@ function Row({ t, selected, onOpen }) {
   const u = !!t.unread;
   const stub = String(t.id).startsWith('local-'); // a message Gmail just confirmed; the real copy replaces it in a moment
   return (
-    <SwipeRow onArchive={() => { if (!stub) act.archive(t.id); }}>
+    <SwipeRow bg={selected ? T.tintSoft : u ? T.bg : T.read} onArchive={() => { if (!stub) act.archive(t.id); }}>
     <Pressable onPress={press(() => { if (!stub) onOpen(t.id); })} style={({ pressed }) => [st.row, { backgroundColor: selected ? T.tintSoft : u ? T.bg : T.read }, pressed && !selected && { backgroundColor: '#E8EDF5' }]}>
       <Avatar who={t.from} />
       <View style={{ flex: 1, marginLeft: 14 }}>
@@ -222,7 +294,7 @@ export function ThreadList({ box, openId, onOpen, onMenu, onAvatar, onCompose, w
   const data = remote && remote.q === q.trim() && remote.items ? remote.items : items;
   return (
     <View style={{ flex: 1, backgroundColor: T.bg }}>
-      <View style={{ paddingTop: ins.top + 8, paddingHorizontal: 12, paddingBottom: 4 }}>
+      <View style={{ paddingTop: topPad(ins), paddingHorizontal: 12, paddingBottom: 4 }}>
         <View style={st.pill}>
           <IconBtn name="menu" onPress={onMenu} label="Menu" />
           <TextInput value={q} onChangeText={setQ} placeholder="Search in mail" placeholderTextColor={T.faint} returnKeyType="search" onSubmitEditing={runRemote} style={st.pillInput} autoCorrect={false} autoCapitalize="none" />
@@ -370,7 +442,7 @@ export function Conversation({ id, onBack, onCompose, wide, onGone }) {
   ]);
   return (
     <View style={{ flex: 1, backgroundColor: T.bg }}>
-      <View style={[st.convBar, { paddingTop: ins.top + 4 }]}>
+      <View style={[st.convBar, { paddingTop: topPad(ins) - 2 }]}>
         {!wide ? <IconBtn name="arrow-back" onPress={onBack} label="Back" /> : <View style={{ width: 8 }} />}
         <View style={{ flex: 1 }} />
         <IconBtn name="archive" onPress={() => { act.archive(id); onGone(); }} label="Archive" />
@@ -517,7 +589,7 @@ export function Compose({ draft, onClose }) {
   return (
     <Modal visible animationType="slide" presentationStyle="fullScreen" onRequestClose={cancel}>
       <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={{ flex: 1, backgroundColor: T.bg }}>
-        <View style={[st.compBar, { paddingTop: ins.top + 6 }]}>
+        <View style={[st.compBar, { paddingTop: topPad(ins) }]}>
           <IconBtn name="arrow-back" onPress={cancel} label="Close" />
           <View style={{ flex: 1 }} />
           <IconBtn name="send" color={T.tint} onPress={send} label="Send" />
@@ -574,7 +646,7 @@ const st = StyleSheet.create({
   sbTrack: { position: 'absolute', left: 0, right: 0, bottom: 0, height: 3, backgroundColor: '#ffffff1A', overflow: 'hidden' },
   sbBar: { width: 120, height: 3, backgroundColor: '#A8C7FA' },
   // drawer + sheet
-  drawerWrap: { ...StyleSheet.absoluteFillObject, zIndex: 60 },
+  drawerWrap: { ...StyleSheet.absoluteFillObject, zIndex: 60, elevation: 60 },
   drawer: { position: 'absolute', left: 0, top: 0, bottom: 0, backgroundColor: '#F6F8FC', borderTopRightRadius: 16, borderBottomRightRadius: 16, overflow: 'hidden' },
   drawerHead: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 24, height: 64 },
   drawerLogo: { fontSize: 22, color: '#5F6368', fontWeight: '500' },
@@ -589,6 +661,8 @@ const st = StyleSheet.create({
   pill: { flexDirection: 'row', alignItems: 'center', backgroundColor: T.pill, borderRadius: 28, height: 52, paddingLeft: 4 },
   pillInput: { outlineWidth: 0, outlineStyle: 'none', flex: 1, fontSize: 17, color: T.ink, paddingVertical: 0, marginLeft: 2 },
   boxLabel: { fontSize: 12, color: T.sub, fontWeight: '500', paddingHorizontal: 16, paddingTop: 10, paddingBottom: 6 },
+  setHead: { fontSize: 13, fontWeight: '700', color: T.tint, paddingHorizontal: 20, paddingTop: 22, paddingBottom: 4 },
+  setLine: { height: hair, backgroundColor: T.line, marginTop: 10, marginLeft: 20 },
   swipeBg: { ...StyleSheet.absoluteFillObject, backgroundColor: '#1E8E3E', flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 24 },
   row: { flexDirection: 'row', paddingVertical: 11, paddingLeft: 16, paddingRight: 16 },
   from: { fontSize: 16, flexShrink: 1 }, cnt: { fontSize: 13, color: T.faint },

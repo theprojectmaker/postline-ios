@@ -7,8 +7,8 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import * as Updates from 'expo-updates';
 import * as Notifications from 'expo-notifications';
 import { AppState } from 'react-native';
-import { MailProvider } from './src/store';
-import { AccountSheet, Banner, Compose, Conversation, Drawer, SendBanner, ThreadList } from './src/views';
+import { MailProvider, useMail } from './src/store';
+import { AccountSheet, Banner, Compose, Conversation, Drawer, SendBanner, SettingsSheet, ThreadList } from './src/views';
 import { T, WIDE, LISTW, hair } from './src/theme';
 
 // Swipe in from the left edge: opens the menu (back to the list when a conversation is open on a phone).
@@ -29,6 +29,8 @@ function Shell() {
   const [draft, setDraft] = useState(null);
   const [drawer, setDrawer] = useState(false);
   const [account, setAccount] = useState(false);
+  const [settings, setSettings] = useState(false);
+  const { act } = useMail();
   const compose = useCallback((d) => setDraft(d || {}), []);
   // tapping a new-mail notification opens that conversation
   useEffect(() => {
@@ -44,7 +46,7 @@ function Shell() {
     return () => h.remove();
   }, [openId, drawer]);
 
-  const list = <ThreadList box={box} openId={openId} onOpen={setOpenId} onMenu={() => setDrawer(true)} onAvatar={() => setAccount(true)} onCompose={compose} wide={wide} />;
+  const list = <ThreadList box={box} openId={openId} onOpen={setOpenId} onMenu={() => { act.diag('menu button pressed'); setDrawer(true); }} onAvatar={() => setAccount(true)} onCompose={compose} wide={wide} />;
   const conv = openId ? <Conversation key={openId} id={openId} wide={wide} onBack={() => setOpenId(null)} onGone={() => setOpenId(null)} onCompose={compose} />
     : <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: T.bg }}><MaterialCommunityIcons name="gmail" size={56} color="#DADCE0" /><Text style={{ color: T.faint, fontSize: 16, marginTop: 10 }}>No conversation selected</Text></View>;
 
@@ -59,7 +61,8 @@ function Shell() {
         </View>
       ) : openId ? conv : list}
       <EdgeSwipe onSwipe={() => { if (!wide && openId) setOpenId(null); else setDrawer(true); }} />
-      <Drawer open={drawer} onClose={() => setDrawer(false)} box={box} setBox={pickBox} />
+      <Drawer open={drawer} onClose={() => setDrawer(false)} box={box} setBox={pickBox} onSettings={() => setSettings(true)} />
+      <SettingsSheet open={settings} onClose={() => setSettings(false)} />
       <AccountSheet open={account} onClose={() => setAccount(false)} />
       <SendBanner />
       {draft && <Compose key={JSON.stringify(draft).length + (draft.threadId || '')} draft={draft} onClose={() => setDraft(null)} />}

@@ -3,6 +3,7 @@
 //   CloudKit -> Gmail: the app's requests in record pl-inbox (send, reply, read, archive, trash, star, open, search) are executed
 // Usage: node bridge/bridge.mjs [--once]      (--once: one sync + one request pass, then exit)
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { loadConfig, STATE_FILE, here } from './config.mjs';
 import { makeCk, PART } from './ck.mjs';
@@ -57,11 +58,12 @@ async function detailRecord(id) {
   }
 }
 
+const START = Date.now();
 let lastTickDone = Date.now();
 let publishing = false, pendingForce = false, lastPublish = 0, info = { unread: 0 };
 function stateItem(extra = {}) {
   const handled = Object.fromEntries(Object.entries(S.done).sort((a, b) => b[1].ts - a[1].ts).slice(0, 100).map(([k, v]) => [k, { ok: v.ok, err: v.err, ts: v.ts, ...(v.res || {}) }]));
-  const body = { ts: Date.now(), online: true, src: cfg.role, account, ver: S.ver, parts: S.parts, cver: S.cver, cparts: S.cparts, ccount: Object.keys(S.contacts).length, crawlLeft: S.crawl.q.length, unread: info.unread, handled, ...extra };
+  const body = { ts: Date.now(), online: true, src: cfg.role, where: cfg.where, host: os.hostname(), since: START, push: Object.keys(S.push).length, account, ver: S.ver, parts: S.parts, cver: S.cver, cparts: S.cparts, ccount: Object.keys(S.contacts).length, crawlLeft: S.crawl.q.length, unread: info.unread, handled, ...extra };
   return { name: 'pl-state', json: ck.pack(body), ver: Date.now() };
 }
 async function publishState(extra = {}) {
@@ -162,6 +164,7 @@ async function execute(op) {
       if (!S.push[tok]) { S.push[tok] = { at: Date.now() }; S.pushSince = Date.now(); await sendPush([{ title: 'Postline', body: 'Notifications are on. New mail will pop up here.', data: { kind: 'test' } }]); }
       return { res: { registered: 1 } };
     }
+    case 'diag': log('APP DIAG:', String(op.msg || '').slice(0, 160)); return {};
     case 'pushtest': await sendPush([{ title: 'Postline', body: 'Notifications are working ✓', data: { kind: 'test' } }]); return { res: { sent: Object.keys(S.push).length } };
     case 'suggest': {
       if (!mail.suggest) throw new Error('This backend has no directory search');

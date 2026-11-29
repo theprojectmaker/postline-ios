@@ -147,6 +147,8 @@ export function MailProvider({ children }) {
     star: (id, on) => enqueue({ t: 'star', th: id, on }, { id, patch: { star: on } }),
     send: (m) => { const id = enqueue({ t: 'send', ...m }); setSends((c) => [...c, { id, to: m.to || m.bcc, subject: m.subject, body: m.body, status: 'sending' }]); if (demo.isDemo()) setTimeout(() => setSends((c) => c.map((x) => (x.id === id ? { ...x, status: 'sent' } : x))), 3500); return id; },
     syncNow: () => enqueue({ t: 'refresh' }),
+    diag: (msg) => { if (!demo.isDemo()) enqueue({ t: 'diag', msg: String(msg).slice(0, 160) }); }, // lets the server log what this phone is doing (troubleshooting)
+    pushTest: () => enqueue({ t: 'pushtest' }),
   }), [enqueue]);
 
   // ---- conversations: cache first, then iCloud; when the bridge has not written it yet, ask for it and wait
