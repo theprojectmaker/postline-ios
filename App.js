@@ -1,7 +1,7 @@
 // Postline — your Gmail, through the locked network, laid out like the Gmail app.
 // iPad: list on the left, conversation on the right. iPhone: list, then the conversation. The menu (☰) opens the drawer.
-import React, { useCallback, useEffect, useState } from 'react';
-import { BackHandler, StatusBar, View, Text, useWindowDimensions } from 'react-native';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { BackHandler, PanResponder, StatusBar, View, Text, useWindowDimensions } from 'react-native';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import * as Updates from 'expo-updates';
@@ -10,6 +10,16 @@ import { AppState } from 'react-native';
 import { MailProvider } from './src/store';
 import { AccountSheet, Banner, Compose, Conversation, Drawer, SendBanner, ThreadList } from './src/views';
 import { T, WIDE, LISTW, hair } from './src/theme';
+
+// Swipe in from the left edge: opens the menu (back to the list when a conversation is open on a phone).
+function EdgeSwipe({ onSwipe }) {
+  const cb = useRef(onSwipe); cb.current = onSwipe;
+  const pan = useMemo(() => PanResponder.create({
+    onStartShouldSetPanResponder: () => true,
+    onPanResponderRelease: (_, g) => { if (g.dx > 36 && Math.abs(g.dx) > Math.abs(g.dy)) cb.current(); },
+  }), []);
+  return <View {...pan.panHandlers} style={{ position: 'absolute', left: 0, top: 110, bottom: 0, width: 26, zIndex: 5 }} />;
+}
 
 function Shell() {
   const { width } = useWindowDimensions();
@@ -48,6 +58,7 @@ function Shell() {
           <View style={{ flex: 1 }}>{conv}</View>
         </View>
       ) : openId ? conv : list}
+      <EdgeSwipe onSwipe={() => { if (!wide && openId) setOpenId(null); else setDrawer(true); }} />
       <Drawer open={drawer} onClose={() => setDrawer(false)} box={box} setBox={pickBox} />
       <AccountSheet open={account} onClose={() => setAccount(false)} />
       <SendBanner />

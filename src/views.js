@@ -1,6 +1,6 @@
 // Mail screens, styled like the Gmail app: search pill + drawer, thread list with letter avatars, conversation, compose.
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, Animated, Easing, FlatList, KeyboardAvoidingView, Modal, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View, useWindowDimensions } from 'react-native';
+import { ActivityIndicator, Alert, Animated, Easing, FlatList, KeyboardAvoidingView, Modal, PanResponder, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View, useWindowDimensions } from 'react-native';
 import { MaterialIcons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { WebView } from 'react-native-webview';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -66,19 +66,21 @@ export function Drawer({ open, onClose, box, setBox }) {
   const { width } = useWindowDimensions();
   const W = Math.min(320, Math.round(width * 0.85));
   const x = useRef(new Animated.Value(0)).current;
-  const [mounted, setMounted] = useState(open);
   useEffect(() => {
-    if (open) { setMounted(true); Animated.timing(x, { toValue: 1, duration: 230, easing: Easing.out(Easing.cubic), useNativeDriver: true }).start(); }
-    else Animated.timing(x, { toValue: 0, duration: 190, easing: Easing.in(Easing.cubic), useNativeDriver: true }).start(() => setMounted(false));
+    Animated.timing(x, { toValue: open ? 1 : 0, duration: open ? 230 : 190, easing: open ? Easing.out(Easing.cubic) : Easing.in(Easing.cubic), useNativeDriver: true }).start();
   }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
-  if (!mounted) return null;
+  const closeRef = useRef(onClose); closeRef.current = onClose;
+  const pan = useMemo(() => PanResponder.create({ // swipe the open panel to the left: close
+    onMoveShouldSetPanResponderCapture: (_, g) => g.dx < -12 && Math.abs(g.dx) > Math.abs(g.dy) * 1.5,
+    onPanResponderRelease: (_, g) => { if (g.dx < -50 || g.vx < -0.6) closeRef.current(); },
+  }), []);
   const unread = status ? status.unread : list.filter((t) => t.unread && (t.flags || []).includes('inbox')).length;
   return (
-    <View style={st.drawerWrap} pointerEvents="box-none">
+    <View style={st.drawerWrap} pointerEvents={open ? 'auto' : 'none'}>
       <Animated.View style={[StyleSheet.absoluteFill, { backgroundColor: '#000', opacity: x.interpolate({ inputRange: [0, 1], outputRange: [0, 0.4] }) }]}>
         <Pressable style={{ flex: 1 }} onPress={onClose} />
       </Animated.View>
-      <Animated.View style={[st.drawer, { width: W, paddingTop: ins.top + 8, transform: [{ translateX: x.interpolate({ inputRange: [0, 1], outputRange: [-W, 0] }) }] }]}>
+      <Animated.View {...pan.panHandlers} style={[st.drawer, { width: W, paddingTop: ins.top + 8, transform: [{ translateX: x.interpolate({ inputRange: [0, 1], outputRange: [-W, 0] }) }] }]}>
         <ScrollView contentContainerStyle={{ paddingBottom: 24 }}>
           <View style={st.drawerHead}>
             <MaterialCommunityIcons name="gmail" size={30} color={T.logo} />
@@ -131,12 +133,41 @@ export function AccountSheet({ open, onClose }) {
 }
 
 // ---------- thread list
+function SwipeRow({ onArchive, children }) {
+  const x = useRef(new Animated.Value(0)).current;
+  const w = useRef(360);
+  const cb = useRef(onArchive); cb.current = onArchive;
+  const back = () => Animated.spring(x, { toValue: 0, useNativeDriver: true, friction: 8, tension: 90 }).start();
+  const pan = useMemo(() => PanResponder.create({
+    onMoveShouldSetPanResponderCapture: (_, g) => Math.abs(g.dx) > 14 && Math.abs(g.dx) > Math.abs(g.dy) * 2,
+    onPanResponderTerminationRequest: () => false,
+    onPanResponderMove: (_, g) => x.setValue(g.dx),
+    onPanResponderRelease: (_, g) => {
+      if (Math.abs(g.dx) > w.current * 0.3 || (Math.abs(g.vx) > 0.8 && Math.abs(g.dx) > 50)) {
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+        Animated.timing(x, { toValue: (g.dx > 0 ? 1 : -1) * w.current, duration: 150, easing: Easing.out(Easing.quad), useNativeDriver: true }).start(() => { cb.current(); setTimeout(back, 120); });
+      } else back();
+    },
+    onPanResponderTerminate: back,
+  }), []); // eslint-disable-line react-hooks/exhaustive-deps
+  return (
+    <View onLayout={(e) => { w.current = e.nativeEvent.layout.width || 360; }} style={{ overflow: 'hidden' }}>
+      <View style={st.swipeBg}>
+        <Animated.View style={{ opacity: x.interpolate({ inputRange: [0, 40], outputRange: [0, 1], extrapolate: 'clamp' }) }}><Icon name="archive" size={26} color="#fff" /></Animated.View>
+        <Animated.View style={{ opacity: x.interpolate({ inputRange: [-40, 0], outputRange: [1, 0], extrapolate: 'clamp' }) }}><Icon name="archive" size={26} color="#fff" /></Animated.View>
+      </View>
+      <Animated.View {...pan.panHandlers} style={{ transform: [{ translateX: x }] }}>{children}</Animated.View>
+    </View>
+  );
+}
+
 function Row({ t, selected, onOpen }) {
   const { act } = useMail();
   const star = (t.flags || []).includes('star');
   const sentBox = (t.flags || []).includes('sent') && !(t.flags || []).includes('inbox');
   const u = !!t.unread;
   return (
+    <SwipeRow onArchive={() => act.archive(t.id)}>
     <Pressable onPress={press(() => onOpen(t.id))} style={({ pressed }) => [st.row, { backgroundColor: selected ? T.tintSoft : u ? T.bg : T.read }, pressed && !selected && { backgroundColor: '#E8EDF5' }]}>
       <Avatar who={t.from} />
       <View style={{ flex: 1, marginLeft: 14 }}>
@@ -159,6 +190,7 @@ function Row({ t, selected, onOpen }) {
         </View>
       </View>
     </Pressable>
+    </SwipeRow>
   );
 }
 
@@ -522,6 +554,7 @@ const st = StyleSheet.create({
   pill: { flexDirection: 'row', alignItems: 'center', backgroundColor: T.pill, borderRadius: 28, height: 52, paddingLeft: 4 },
   pillInput: { outlineWidth: 0, outlineStyle: 'none', flex: 1, fontSize: 17, color: T.ink, paddingVertical: 0, marginLeft: 2 },
   boxLabel: { fontSize: 12, color: T.sub, fontWeight: '500', paddingHorizontal: 16, paddingTop: 10, paddingBottom: 6 },
+  swipeBg: { ...StyleSheet.absoluteFillObject, backgroundColor: '#1E8E3E', flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 24 },
   row: { flexDirection: 'row', paddingVertical: 11, paddingLeft: 16, paddingRight: 16 },
   from: { fontSize: 16, flexShrink: 1 }, cnt: { fontSize: 13, color: T.faint },
   when: { fontSize: 12, color: T.faint, marginLeft: 8 },
