@@ -10,6 +10,7 @@ import { appendOps, readList, readState, readThread, readSearch, readGlobal, can
 import { uid } from './util';
 import * as demo from './demo';
 
+const DETAIL_REV = 2; // saved conversations older than this may hold Gmail's "Scanning for viruses" placeholder instead of the attachment
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 if (Platform.OS !== 'web') {
   Notifications.setNotificationHandler({ handleNotification: async () => ({ shouldShowBanner: true, shouldShowList: true, shouldShowAlert: true, shouldPlaySound: true, shouldSetBadge: false }) });
@@ -205,14 +206,15 @@ export function MailProvider({ children }) {
     const cached = threads.current[id] || await jget(K.th + id, null);
     if (cached) threads.current[id] = cached;
     const want = (list.find((x) => x.id === id) || {}).h;
-    if (cached && (!want || cached.h === want)) return cached;
+    if (cached && (cached.rev || 0) >= DETAIL_REV && (!want || cached.h === want)) return cached;
     let asked = false, best = cached;
-    if (!cached) { asked = true; enqueue({ t: 'open', th: id }); } // ask at once, then watch for the answer
+    if (!cached || (cached.rev || 0) < DETAIL_REV) { asked = true; enqueue({ t: 'open', th: id }); } // ask at once, then watch for the answer
     for (let i = 0; i < 60; i++) {
       if (signal && signal.aborted) return best;
       try {
         const t = await readThread(R.current.cfg, id);
-        if (t) { best = t; if (!want || t.h === want) { stash(id, t); return t; } }
+        if (t && (t.rev || 0) >= DETAIL_REV) { best = t; if (!want || t.h === want) { stash(id, t); return t; } }
+        else if (t && !best) best = t; // an old-format copy: show it only if the server never refreshes it
       } catch (e) { if (best) return best; }
       if (i === 0 && best && best !== cached) { /* stale copy is on screen already */ }
       if (!asked) { asked = true; enqueue({ t: 'open', th: id }); }
