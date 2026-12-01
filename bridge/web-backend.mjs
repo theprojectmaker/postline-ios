@@ -153,11 +153,13 @@ export async function makeWebBackend(cfg, log = console.log) {
             const c = body.cloneNode(true); c.querySelectorAll('.aQH, .aZo, .aSH').forEach((n) => n.remove());
             return { text, html: c.innerHTML };
           })(),
+          driveShape: [...e.querySelectorAll('*')].filter((n) => n.children.length === 0 && /^(Add to Drive|Download)$/i.test((n.innerText || '').trim())).slice(0, 2).map((n) => { const chain = []; for (let x = n; x && x !== e && chain.length < 8; x = x.parentElement) chain.push(x.tagName.toLowerCase() + '.' + String(x.className || '').split(' ').slice(0, 3).join('.') + '[' + x.getAttributeNames().filter((a) => !/^(class|style|id)$/.test(a)).join(',') + ']'); return chain.join(' < '); }),
           chipShape: [...e.querySelectorAll('.aQH, .aZo, .aSH')].slice(0, 3).map((c) => [c, ...c.querySelectorAll('*')].slice(0, 10).map((n) => n.tagName.toLowerCase() + '.' + String(n.className || '').split(' ').slice(0, 3).join('.') + '[' + n.getAttributeNames().filter((a) => !/^(class|style|id)$/.test(a)).join(',') + ']').join(' ')),
           atts: [...e.querySelectorAll('[download_url]')].map((a) => { const du = a.getAttribute('download_url') || ''; const i1 = du.indexOf(':'), i2 = du.indexOf(':', i1 + 1); return { mime: du.slice(0, i1), name: du.slice(i1 + 1, i2), url: du.slice(i2 + 1), sizeText: ((a.querySelector('.SaH, .aYp, .aQ3') || {}).innerText || '').trim() }; }).filter((x) => x.url && x.name) };
       });
       return { subject, msgs };
     });
+    if (DBG) for (const m of data.msgs) if (m.driveShape && m.driveShape.length && !(m.atts || []).length) console.log('    add-to-drive button without attachment:', JSON.stringify(m.driveShape));
     if (DBG) for (const m of data.msgs) if (m.chipShape && m.chipShape.length && !(m.atts || []).length) console.log('    chips without a download_url:', JSON.stringify(m.chipShape));
     lap('evaluated');
     return { subject: data.subject, msgs: data.msgs, me };
