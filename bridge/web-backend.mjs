@@ -147,19 +147,22 @@ export async function makeWebBackend(cfg, log = console.log) {
             if (!body) return { text: '', html: '' };
             const chips = [...body.querySelectorAll('.aQH, .aZo, .aSH')];
             chips.forEach((n) => { n.dataset.plDisp = n.style.display; n.style.display = 'none'; }); // keep the attachment chips out of the message text
-            const strip = (t) => t.split('\n').filter((l) => !/^\s*(Scanning for viruses\.\.\.|Scanned by Gmail|Add to Drive|Download)\s*$/i.test(l)).join('\n').replace(/\n{3,}/g, '\n\n').trim();
+            const strip = (t) => t.split('\n').filter((l) => !/^[>\s]*(Scanning for viruses\.\.\.|Scanned by Gmail|Add to Drive|Download)\s*$/i.test(l)).join('\n').replace(/\n{3,}/g, '\n\n').trim();
             const text = strip(body.innerText || '');
             chips.forEach((n) => { n.style.display = n.dataset.plDisp || ''; });
             const c = body.cloneNode(true); c.querySelectorAll('.aQH, .aZo, .aSH').forEach((n) => n.remove());
             return { text, html: c.innerHTML };
           })(),
+          chipShape: [...e.querySelectorAll('.aQH, .aZo, .aSH')].slice(0, 3).map((c) => [c, ...c.querySelectorAll('*')].slice(0, 10).map((n) => n.tagName.toLowerCase() + '.' + String(n.className || '').split(' ').slice(0, 3).join('.') + '[' + n.getAttributeNames().filter((a) => !/^(class|style|id)$/.test(a)).join(',') + ']').join(' ')),
           atts: [...e.querySelectorAll('[download_url]')].map((a) => { const du = a.getAttribute('download_url') || ''; const i1 = du.indexOf(':'), i2 = du.indexOf(':', i1 + 1); return { mime: du.slice(0, i1), name: du.slice(i1 + 1, i2), url: du.slice(i2 + 1), sizeText: ((a.querySelector('.SaH, .aYp, .aQ3') || {}).innerText || '').trim() }; }).filter((x) => x.url && x.name) };
       });
       return { subject, msgs };
     });
+    if (DBG) for (const m of data.msgs) if (m.chipShape && m.chipShape.length && !(m.atts || []).length) console.log('    chips without a download_url:', JSON.stringify(m.chipShape));
     lap('evaluated');
     return { subject: data.subject, msgs: data.msgs, me };
   }
+  const decName = (n) => { try { return decodeURIComponent(String(n)); } catch { return String(n); } };
   const sizeOf = (t) => { const m = String(t || '').match(/([\d.,]+)\s*([KMG]?)B?/i); if (!m) return 0; const n = parseFloat(m[1].replace(',', '.')) || 0; return Math.round(n * ({ K: 1024, M: 1048576, G: 1073741824 }[m[2].toUpperCase()] || 1)); };
   async function accountEmail() {
     if (accountEmail.v) return accountEmail.v;
@@ -340,7 +343,7 @@ export async function makeWebBackend(cfg, log = console.log) {
       const base = rows.get(id) || {};
       const msgs = t.msgs.map((m, i) => ({
         id: m.id || `${id}-${i}`, from: m.email ? `${m.name} <${m.email}>` : m.name, to: (m.to || []).join(', '), cc: '', subject: t.subject, date: Date.parse((m.date || '').replace(/ | /g, ' ')) || base.date || 0,
-        msgid: '', refs: '', unread: false, labels: (t.me && m.email && m.email.toLowerCase() === t.me) ? ['SENT'] : ['INBOX'], text: (m.text || '').slice(0, 60000), html: '', atts: (m.atts || []).slice(0, 12).map((a) => ({ name: a.name, mime: a.mime, url: a.url, size: sizeOf(a.sizeText) })), snippet: (m.text || '').replace(/\s+/g, ' ').slice(0, 100),
+        msgid: '', refs: '', unread: false, labels: (t.me && m.email && m.email.toLowerCase() === t.me) ? ['SENT'] : ['INBOX'], text: (m.text || '').slice(0, 60000), html: '', atts: (m.atts || []).slice(0, 12).map((a) => ({ name: decName(a.name), mime: a.mime, url: a.url, size: sizeOf(a.sizeText) })), snippet: (m.text || '').replace(/\s+/g, ' ').slice(0, 100),
       }));
       const last = msgs[msgs.length - 1];
       const summary = { ...base, id, h: base.h || String(last.date), subject: t.subject || base.subject || '(no subject)', n: msgs.length, date: last.date || base.date || Date.now(), snippet: base.snippet || last.snippet, from: base.from || last.from, unread: !!base.unread, flags: base.flags || ['inbox'], att: !!base.att };
