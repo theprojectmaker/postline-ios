@@ -1,8 +1,7 @@
 // Mail screens, styled like the Gmail app: search pill + drawer, thread list with letter avatars, conversation, compose.
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, Animated, Easing, FlatList, KeyboardAvoidingView, Modal, PanResponder, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View, useWindowDimensions } from 'react-native';
+import { ActivityIndicator, Alert, Animated, Easing, FlatList, KeyboardAvoidingView, Modal, PanResponder, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View, useWindowDimensions, Linking } from 'react-native';
 import { MaterialIcons, MaterialCommunityIcons } from '@expo/vector-icons';
-import { WebView } from 'react-native-webview';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
 import * as DocumentPicker from 'expo-document-picker';
@@ -10,7 +9,7 @@ import * as ImagePicker from 'expo-image-picker';
 import * as Sharing from 'expo-sharing';
 import * as FS from 'expo-file-system/legacy';
 import { T, hair, avatarColor, UI_REV } from './theme';
-import { fullDate, fwdPrefix, initial, lastToken, listDate, looksEmail, matchContacts, parseAddr, quoteFor, replaceLastToken, rePrefix, senderName, validEmails } from './util';
+import { fullDate, fwdPrefix, initial, lastToken, listDate, looksEmail, matchContacts, parseAddr, splitQuote, quoteFor, replaceLastToken, rePrefix, senderName, validEmails } from './util';
 import { useMail } from './store';
 
 export const BOXES = [
@@ -235,7 +234,7 @@ function Row({ t, selected, onOpen, selecting, picked, onPick }) {
       {picked ? <View style={{ width: 40, height: 40, borderRadius: 20, backgroundColor: T.tint, alignItems: 'center', justifyContent: 'center' }}><Icon name="check" size={22} color="#fff" /></View> : <Avatar who={t.from} />}
       <View style={{ flex: 1, marginLeft: 14 }}>
         <View style={{ flexDirection: 'row', alignItems: 'baseline' }}>
-          <Text numberOfLines={1} style={[st.from, u ? { fontWeight: '700', color: T.ink } : { color: T.sub }]}>{sentBox ? 'To: ' : ''}{senderName(t.from)}</Text>
+          <Text numberOfLines={1} style={[st.from, u ? { fontWeight: '700', color: T.ink } : { color: T.sub }]}>{t.who && t.n > 1 ? t.who : (sentBox ? 'To: ' : '') + senderName(t.from)}</Text>
           {t.n > 1 && <Text style={st.cnt}> {t.n}</Text>}
           <View style={{ flex: 1 }} />
           {t.att ? <Icon name="attach-file" size={15} color={T.faint} style={{ marginRight: 2 }} /> : null}
@@ -263,6 +262,7 @@ export function ThreadList({ box, openId, onOpen, onMenu, onAvatar, onCompose, w
   const ins = useSafeAreaInsets();
   const def = BOXES.find((b) => b.key === box) || BOXES[0];
   const [q, setQ] = useState('');
+  const [searching, setSearching] = useState(false);
   const [filt, setFilt] = useState(null);   // 'unread' | 'att' | 'star' | null
   const [sel, setSel] = useState([]);       // ids picked with a long press
   const [remote, setRemote] = useState(null); // {q, items|null(loading)|err}
@@ -305,7 +305,7 @@ export function ThreadList({ box, openId, onOpen, onMenu, onAvatar, onCompose, w
         ) : (
         <View style={st.pill}>
           <IconBtn name="menu" onPress={onMenu} label="Menu" />
-          <TextInput value={q} onChangeText={setQ} placeholder="Search in mail" placeholderTextColor={T.faint} returnKeyType="search" onSubmitEditing={runRemote} style={st.pillInput} autoCorrect={false} autoCapitalize="none" />
+          <TextInput value={q} onChangeText={setQ} placeholder="Search in mail" placeholderTextColor={T.faint} returnKeyType="search" onFocus={() => setSearching(true)} onBlur={() => setSearching(false)} onSubmitEditing={runRemote} style={st.pillInput} autoCorrect={false} autoCapitalize="none" />
           {!!q ? <IconBtn name="close" onPress={() => setQ('')} label="Clear" /> : (
             <Pressable onPress={press(onAvatar)} hitSlop={6} style={{ marginRight: 8 }} accessibilityLabel="Account">
               <Avatar who={(status && status.account) || 'P'} size={32} />
@@ -313,8 +313,8 @@ export function ThreadList({ box, openId, onOpen, onMenu, onAvatar, onCompose, w
           )}
         </View>
         )}
-        {sel.length === 0 && (
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginTop: 10 }} contentContainerStyle={{ gap: 8, paddingRight: 8 }}>
+        {sel.length === 0 && (searching || !!q || !!filt) && (
+          <ScrollView horizontal keyboardShouldPersistTaps="always" showsHorizontalScrollIndicator={false} style={{ marginTop: 10 }} contentContainerStyle={{ gap: 8, paddingRight: 8 }}>
             {[['unread', 'Unread'], ['att', 'Attachments'], ['star', 'Starred']].map(([k, label]) => (
               <Pressable key={k} onPress={press(() => setFilt(filt === k ? null : k))} style={[st.chipF, filt === k && { backgroundColor: T.tintSoft, borderColor: T.tintSoft }]}>
                 {filt === k && <Icon name="check" size={16} color={T.chipInk} style={{ marginRight: 4 }} />}
@@ -331,7 +331,7 @@ export function ThreadList({ box, openId, onOpen, onMenu, onAvatar, onCompose, w
           </Pressable>
         )}
       </View>
-      <Text style={st.boxLabel}>{def.name}</Text>
+      <Text style={st.boxLabel}>{def.key === 'inbox' ? 'Primary' : def.name}</Text>
       <FlatList
         data={data} keyExtractor={(t) => t.id} keyboardDismissMode="on-drag"
         extraData={sel} renderItem={({ item }) => <Row t={item} selected={wide && openId === item.id} onOpen={onOpen} selecting={sel.length > 0} picked={sel.includes(item.id)} onPick={pick} />}
@@ -351,14 +351,7 @@ export function ThreadList({ box, openId, onOpen, onMenu, onAvatar, onCompose, w
 }
 
 // ---------- conversation
-function MessageHtml({ html }) {
-  const [h, setH] = useState(300);
-  const doc = `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{font:15px -apple-system,Helvetica,sans-serif;color:#1f1f1f;margin:0;word-wrap:break-word;overflow-wrap:anywhere}img{max-width:100%;height:auto}table{max-width:100%}a{color:#0b57d0}blockquote{margin:0 0 0 8px;padding-left:10px;border-left:3px solid #e3e3e3;color:#444746}</style></head><body>${html}<script>function s(){window.ReactNativeWebView.postMessage(String(document.documentElement.scrollHeight))}window.onload=s;setTimeout(s,400);setTimeout(s,1500)</script></body></html>`;
-  return <WebView originWhitelist={['*']} source={{ html: doc }} scrollEnabled={false} style={{ height: h, backgroundColor: 'transparent' }} onMessage={(e) => { const n = Number(e.nativeEvent.data); if (n > 0) setH(Math.min(n + 4, 6000)); }}
-    onShouldStartLoadWithRequest={(r) => r.url === 'about:blank' || r.url.startsWith('data:') || r.url.startsWith('about:')} javaScriptEnabled />;
-}
-
-function AttChip({ a }) {
+function AttChip({ a, k }) {
   const { openAttachment } = useMail();
   const [msg, setMsg] = useState('');
   const [busy, setBusy] = useState(false);
@@ -367,7 +360,7 @@ function AttChip({ a }) {
     if (busy) return;
     setBusy(true); setMsg('Starting…');
     try {
-      const r = await openAttachment(a, setMsg);
+      const r = await openAttachment(a, setMsg, k);
       setMsg('');
       if (await Sharing.isAvailableAsync()) await Sharing.shareAsync(r.uri, { mimeType: r.mime || undefined, dialogTitle: r.name });
       else Alert.alert('Saved', r.name + ' was downloaded.');
@@ -386,24 +379,32 @@ function AttChip({ a }) {
   );
 }
 
-function Message({ m, open, toggle, me, onReply }) {
-  const [fmt, setFmt] = useState(false);
+const Linked = ({ text, style }) => (
+  <Text selectable style={style}>{String(text).split(/(https?:\/\/[^\s<>()"]+)/g).map((p, i) => (i % 2 ? <Text key={i} style={{ color: T.tint }} onPress={() => Linking.openURL(p).catch(() => {})}>{p}</Text> : p))}</Text>
+);
+
+function Message({ m, open, toggle, me, onReply, onMore, pending }) {
   const [det, setDet] = useState(false);
+  const [quoted, setQuoted] = useState(false);
   const mine = (m.labels || []).includes('SENT');
-  const toNames = validEmails(m.to).map((a) => (parseAddr(a).email.toLowerCase() === me ? 'me' : senderName(a)));
+  const [fresh, older] = splitQuote(m.text);
+  const toNames = validEmails(m.to).map((a) => (parseAddr(a).email.toLowerCase() === me ? 'me' : senderName(a).split('@')[0]));
   const toLine = toNames.length ? `to ${toNames.slice(0, 2).join(', ')}${toNames.length > 2 ? ` +${toNames.length - 2}` : ''}` : 'to me';
   return (
     <View style={st.msg}>
       <Pressable onPress={toggle} style={{ flexDirection: 'row', alignItems: 'center' }}>
         <Avatar who={m.from} />
         <View style={{ flex: 1, marginLeft: 14 }}>
-          <Text style={st.msgFrom} numberOfLines={1}>{mine ? 'me' : senderName(m.from)}</Text>
+          <View style={{ flexDirection: 'row', alignItems: 'baseline' }}>
+            <Text style={[st.msgFrom, { flexShrink: 1 }]} numberOfLines={1}>{mine ? 'me' : senderName(m.from)}</Text>
+            <Text style={st.msgDate}>{pending ? 'Sending…' : listDate(m.date)}</Text>
+          </View>
           {open
             ? <Pressable onPress={() => setDet(!det)} hitSlop={6} style={{ flexDirection: 'row', alignItems: 'center' }}><Text style={st.msgTo} numberOfLines={1}>{toLine}</Text><Icon name={det ? 'expand-less' : 'expand-more'} size={16} color={T.faint} /></Pressable>
             : <Text style={st.msgTo} numberOfLines={1}>{m.snippet}</Text>}
         </View>
-        <Text style={st.msgDate}>{open ? listDate(m.date) : listDate(m.date)}</Text>
-        {open && <IconBtn name="reply" size={20} onPress={onReply} label="Reply" />}
+        {open && !pending && <IconBtn name="reply" size={21} onPress={onReply} label="Reply" />}
+        {open && !pending && <IconBtn name="more-horiz" size={21} onPress={onMore} label="More" />}
       </Pressable>
       {open && (
         <View style={{ marginTop: 12 }}>
@@ -415,11 +416,12 @@ function Message({ m, open, toggle, me, onReply }) {
               <Text style={st.detL}>date <Text style={st.detV}>{fullDate(m.date)}</Text></Text>
             </View>
           )}
-          {fmt && m.html ? <MessageHtml html={m.html} /> : <Text selectable style={st.body}>{m.text || '(no text)'}</Text>}
-          {!!m.html && (
-            <Pressable onPress={() => setFmt(!fmt)} style={{ marginTop: 10 }}><Text style={{ color: T.tint, fontSize: 13 }}>{fmt ? 'Show plain text' : 'Show formatted message'}</Text></Pressable>
+          {!!fresh ? <Linked text={fresh} style={st.body} /> : !(m.atts || []).length && <Text style={[st.body, { color: T.faint }]}>{m.snippet || 'This message has no text (it may be a picture or an invitation).'}</Text>}
+          {!!older && (
+            <Pressable onPress={press(() => setQuoted(!quoted))} hitSlop={8} style={st.dots} accessibilityLabel="Show quoted text"><Icon name="more-horiz" size={20} color={T.sub} /></Pressable>
           )}
-          {(m.atts || []).map((a, i) => <AttChip key={i} a={a} />)}
+          {!!older && quoted && <Linked text={older} style={[st.body, st.quoted]} />}
+          {(m.atts || []).map((a, i) => <AttChip key={i} a={a} k={m.id + '-' + i} />)}
         </View>
       )}
     </View>
@@ -439,7 +441,6 @@ function Skeleton({ sum }) {
         {sum ? <Avatar who={sum.from} /> : <Animated.View style={{ width: 40, height: 40, borderRadius: 20, backgroundColor: '#E3E3E3', opacity: pulse }} />}
         <View style={{ flex: 1, marginLeft: 14 }}>
           {sum ? <Text style={st.msgFrom} numberOfLines={1}>{senderName(sum.from)}</Text> : bar('40%', 14, 0)}
-          <Text style={st.msgTo} numberOfLines={1}>to me</Text>
         </View>
       </View>
       {sum && !!sum.snippet ? <Text style={[st.body, { marginTop: 14, color: T.faint }]} numberOfLines={3}>{sum.snippet}</Text> : null}
@@ -449,23 +450,31 @@ function Skeleton({ sum }) {
 }
 
 export function Conversation({ id, onBack, onCompose, wide, onGone }) {
-  const { list, loadThread, act, status } = useMail();
+  const { list, loadThread, act, status, outbox, peekThread } = useMail();
   const ins = useSafeAreaInsets();
   const sum = list.find((t) => t.id === id);
-  const [d, setD] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const [d, setD] = useState(() => peekThread(id));
+  const [loading, setLoading] = useState(!d);
   const [openIds, setOpenIds] = useState({});
-  const sig = useRef(null);
+  const opened = useRef(null);
+  const show = (t) => {
+    if (!t || !t.msgs || !t.msgs.length) return;
+    setD(t); setLoading(false);
+    const last = t.msgs[t.msgs.length - 1].id;
+    if (opened.current !== last) { opened.current = last; setOpenIds((o) => ({ ...o, [last]: true })); }
+  };
   useEffect(() => {
-    setD(null); setLoading(true); setOpenIds({});
-    sig.current && (sig.current.aborted = true);
-    const s = { aborted: false }; sig.current = s;
-    loadThread(id, { signal: s }).then((t) => { if (s.aborted) return; setD(t); setLoading(false); if (t && t.msgs) { const last = t.msgs[t.msgs.length - 1]; setOpenIds({ [last.id]: true }); } });
-    if (sum && sum.unread) act.markRead(id, true);
+    const s = { aborted: false };
+    show(peekThread(id));
+    loadThread(id, { signal: s, onData: (t) => { if (!s.aborted) show(t); } }).then((t) => { if (s.aborted) return; show(t); setLoading(false); });
     return () => { s.aborted = true; };
-  }, [id, sum && sum.h]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [id, sum && (sum.c || sum.h)]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (sum && sum.unread) act.markRead(id, true); }, [id]); // eslint-disable-line react-hooks/exhaustive-deps
   if (!sum && !d) return <View style={{ flex: 1, backgroundColor: T.bg }} />;
   const msgs = (d && d.msgs) || [];
+  const flat = (x) => String(x || '').replace(/\s+/g, '').slice(0, 60);
+  // my just-sent replies, until the server's copy of the conversation has them
+  const waiting = outbox.filter((o) => o.th === id && Date.now() - o.msg.date < 600000 && !msgs.some((m) => (m.labels || []).includes('SENT') && flat(m.text).startsWith(flat(o.msg.text)) && (m.date || 0) > o.msg.date - 180000));
   const me = ((status && status.account) || '').toLowerCase();
   const star = sum && (sum.flags || []).includes('star');
   const inInbox = sum && (sum.flags || []).includes('inbox');
@@ -503,7 +512,8 @@ export function Conversation({ id, onBack, onCompose, wide, onGone }) {
         {inInbox && <View style={st.chipRow}><View style={st.chipLbl}><Text style={st.chipLblT}>Inbox</Text></View></View>}
         {loading && !msgs.length && <Skeleton sum={sum} />}
         {!loading && !msgs.length && <Text style={st.empty}>This conversation isn’t available yet. Pull down in the list to refresh, or try again in a moment.</Text>}
-        {msgs.map((m) => <Message key={m.id} m={m} me={me} open={!!openIds[m.id]} toggle={() => setOpenIds((o) => ({ ...o, [m.id]: !o[m.id] }))} onReply={() => replyTo(false)} />)}
+        {msgs.map((m) => <Message key={m.id} m={m} me={me} open={!!openIds[m.id]} toggle={() => setOpenIds((o) => ({ ...o, [m.id]: !o[m.id] }))} onReply={() => replyTo(false)} onMore={more} />)}
+        {waiting.map((o) => <Message key={o.msg.id} m={o.msg} me={me} open pending toggle={() => {}} />)}
         {!!msgs.length && (
           <View style={st.replyRow}>
             <Pressable onPress={press(() => replyTo(false))} style={({ pressed }) => [st.outBtn, pressed && { backgroundColor: '#0000000F' }]}><Icon name="reply" size={18} color={T.sub} /><Text style={st.outBtnT}>Reply</Text></Pressable>
@@ -652,6 +662,12 @@ export function Compose({ draft, onClose }) {
     setCc((v) => (lastToken(v) && focus === 'cc' ? v.slice(0, v.lastIndexOf(',') + 1) : v));
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
   };
+  const asked = useRef({});
+  useEffect(() => {
+    if (!typed || token.length < 3 || token.includes('@') || picks.length >= 3 || asked.current[token]) return undefined;
+    const t = setTimeout(() => { asked.current[token] = 1; setDirBusy(token); suggestRemote(token).finally(() => setDirBusy((b) => (b === token ? '' : b))); }, 500);
+    return () => clearTimeout(t);
+  }, [token, typed]); // eslint-disable-line react-hooks/exhaustive-deps
   const askDirectory = async () => { const q = token; setDirBusy(q); try { await suggestRemote(q); } finally { setDirBusy(''); } };
   const send = () => {
     const tos = validEmails(to), ccs = validEmails(cc), bccs = validEmails(bcc);
@@ -775,6 +791,8 @@ const st = StyleSheet.create({
   msgFrom: { fontSize: 15, fontWeight: '700', color: T.ink }, msgTo: { fontSize: 13, color: T.faint, marginTop: 1 }, msgDate: { fontSize: 12, color: T.faint, marginLeft: 8 },
   details: { backgroundColor: T.read, borderRadius: 12, padding: 12, marginBottom: 10, gap: 3 }, detL: { fontSize: 13, color: T.faint }, detV: { color: T.ink },
   body: { fontSize: 15, lineHeight: 22, color: T.text },
+  dots: { alignSelf: 'flex-start', marginTop: 10, paddingHorizontal: 10, borderRadius: 10, backgroundColor: '#E8EAED' },
+  quoted: { color: T.faint, marginTop: 10, paddingLeft: 10, borderLeftWidth: 2, borderLeftColor: T.line },
   att: { flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: T.read, borderRadius: 12, padding: 12, marginTop: 8, borderWidth: hair, borderColor: T.line },
   replyRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 14, paddingTop: 16, borderTopWidth: hair, borderTopColor: T.line },
   outBtn: { flexDirection: 'row', alignItems: 'center', gap: 8, height: 40, paddingHorizontal: 18, borderRadius: 20, borderWidth: 1, borderColor: T.outline },

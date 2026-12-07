@@ -32,25 +32,26 @@ export async function makeWebBackend(cfg, log = console.log) {
 
   let where = 'idle', lastProgress = Date.now();
   const at = (x) => { lastProgress = Date.now(); where = x + ' @ ' + new Date().toISOString().slice(11, 19); };
-  async function go(hash, waitFor = 'tr.zA, div.nH.h7, .a3s, div[role="main"]') {
+  async function go(hash, p = page, waitFor = 'tr.zA, div.nH.h7, .a3s, div[role="main"]') {
     at('goto ' + hash.slice(0, 30));
-    await page.goto(BASE + hash, { waitUntil: 'domcontentloaded' });
-    if (isLogin(page.url())) throw Object.assign(new Error('Not signed in to Gmail — run bridge\\login-gmail.cmd, sign in, close the window'), { fatal: true });
-    await page.waitForSelector(waitFor.split(', ').map((x) => x + ':visible').join(', '), { timeout: 15000 }).catch(() => {});
-    if (isLogin(page.url())) throw Object.assign(new Error('Not signed in to Gmail — run bridge\\login-gmail.cmd'), { fatal: true });
+    const page_ = p;
+    await page_.goto(BASE + hash, { waitUntil: 'domcontentloaded' });
+    if (isLogin(page_.url())) throw Object.assign(new Error('Not signed in to Gmail — run bridge\\login-gmail.cmd, sign in, close the window'), { fatal: true });
+    await page_.waitForSelector(waitFor.split(', ').map((x) => x + ':visible').join(', '), { timeout: 15000 }).catch(() => {});
+    if (isLogin(page_.url())) throw Object.assign(new Error('Not signed in to Gmail — run bridge\\login-gmail.cmd'), { fatal: true });
     await sleep(600);
   }
 
   // the list DOM is reused between views: wait until the tab title says which view is showing, then let the rows settle
   const HASH = { inbox: '#search/in%3Ainbox', sent: '#sent', starred: '#starred' };
   const TITLES = { inbox: /^(Search results|Inbox)/i, sent: /^Sent/i, starred: /^Starred/i };
-  async function waitView(slug) {
-    if (slug !== 'inbox') for (let i = 0; i < 16; i++) { if (TITLES[slug] ? TITLES[slug].test(await page.title()) : i > 6) break; await sleep(250); }
+  async function waitView(slug, p = page) {
+    if (slug !== 'inbox') for (let i = 0; i < 16; i++) { if (TITLES[slug] ? TITLES[slug].test(await p.title()) : i > 6) break; await sleep(250); }
     // the list DOM fills in gradually (slowly while other tabs are busy): wait until the number of visible rows stops changing
     let prev = -1;
     for (let i = 0; i < 24; i++) {
       await sleep(400);
-      const n = await page.evaluate(() => [...document.querySelectorAll('tr.zA')].filter((t) => t.offsetParent !== null).length).catch(() => 0);
+      const n = await p.evaluate(() => [...document.querySelectorAll('tr.zA')].filter((t) => t.offsetParent !== null).length).catch(() => 0);
       if (n > 0 && n === prev && i >= 2) break;
       prev = n;
     }
@@ -76,6 +77,7 @@ export async function makeWebBackend(cfg, log = console.log) {
         star: !!tr.querySelector('.T-KT-Jp, [aria-label="Starred"]'),
         att: !!tr.querySelector('.brd, [aria-label*="ttachment"]'),
         count: ((tr.querySelector('.bx0, .bqe') || {}).innerText || '').replace(/[^\d]/g, ''),
+        who: [...new Set([...tr.querySelectorAll('.yW span[email]')].map((x) => x.innerText.trim()).filter(Boolean))].join(', '),
       };
     }));
     return raw.filter((r) => r.id).slice(0, max);
@@ -84,16 +86,17 @@ export async function makeWebBackend(cfg, log = console.log) {
   const rowToSummary = (r, flag) => {
     const date = Date.parse(r.date.replace(/ | /g, ' ')) || Date.now();
     const sig = [r.snippet, r.unread, r.star, r.date, r.count].join('|');
-    return { id: r.id, h: sig, subject: (r.subject || '(no subject)').trim(), from: r.fromEmail ? `${r.fromName} <${r.fromEmail}>` : r.fromName, snippet: r.snippet.replace(/^\s*-\s*/, '').trim(), date,
+    return { id: r.id, h: sig, c: [r.snippet, r.date, r.count].join('|'), who: r.who || '', subject: (r.subject || '(no subject)').trim(), from: r.fromEmail ? `${r.fromName} <${r.fromEmail}>` : r.fromName, snippet: r.snippet.replace(/^\s*-\s*/, '').trim(), date,
       unread: r.unread, n: Number(r.count) || 1, flags: [flag, ...(r.star ? ['star'] : [])], att: r.att };
   };
   const BOXES = [['inbox', 'inbox', 'inbox'], ['sent', 'sent', 'sent'], ['starred', 'starred', 'star']];
   let unreadCount = 0, lastInbox = 0;
 
   // Opens a conversation by clicking its row in whichever list shows it (a direct URL does not open multi-message threads).
+  let openedUnread = false;
   const DBG = !!process.env.PL_DEBUG; let L0 = Date.now(); const lap = (l) => { if (DBG) console.log('    +' + String(Date.now() - L0).padStart(6) + 'ms', l); };
   async function openThread(id) {
-    at('openThread'); L0 = Date.now();
+    at('openThread'); L0 = Date.now(); openedUnread = false;
     for (const slug of ['inbox', 'sent', 'starred']) {
       if ((await page.evaluate(() => location.hash).catch(() => '')) !== HASH[slug]) { await go(HASH[slug]); await waitView(slug); }
       const row = page.locator(`tr.zA:visible:has([data-legacy-thread-id="${id}"])`).first();
@@ -102,13 +105,14 @@ export async function makeWebBackend(cfg, log = console.log) {
         lap('row found');
         await row.scrollIntoViewIfNeeded({ timeout: 2500 }).catch(() => {});
         lap('scrolled');
+        openedUnread = await row.evaluate((e) => e.classList.contains('zE')).catch(() => false);
         await row.click({ position: { x: 300, y: 12 }, timeout: 8000 });
         lap('clicked');
         return true;
       }
     }
-    await go('#search/' + encodeURIComponent('rfc822msgid:' + id)).catch(() => {});
-    return false;
+    await go('#all/' + encodeURIComponent(id));
+    return (await page.locator('h2.hP:visible').count().catch(() => 0)) > 0;
   }
 
   // ---- one conversation
@@ -140,7 +144,8 @@ export async function makeWebBackend(cfg, log = console.log) {
       const msgs = [...document.querySelectorAll('div.adn[data-message-id]')].filter((e) => v(e) && e.querySelector('.a3s')).map((e) => {
         const body = e.querySelector('.a3s.aiL, .a3s');
         const from = e.querySelector('.gD');
-        const to = [...e.querySelectorAll('.g2[email], .hb span[email]')].map((x) => x.getAttribute('email'));
+        const seen = new Set();
+        const to = [...e.querySelectorAll('.g2[email], .hb span[email]')].map((x) => { const em = x.getAttribute('email'); if (!em || seen.has(em.toLowerCase())) return ''; seen.add(em.toLowerCase()); const n = (x.getAttribute('name') || '').replace(/[<>,;"]/g, ' ').trim(); return n && n !== 'me' && !n.includes('@') ? n + ' <' + em + '>' : em; }).filter(Boolean);
         const dt = e.querySelector('.g3');
         return { id: (e.closest('[data-legacy-message-id]') || e).getAttribute('data-legacy-message-id') || (e.getAttribute('data-message-id') || ''), name: from ? (from.getAttribute('name') || from.innerText) : '', email: from ? from.getAttribute('email') : '',
           to, date: dt ? (dt.getAttribute('title') || dt.innerText) : '', ...(() => {
@@ -197,7 +202,7 @@ export async function makeWebBackend(cfg, log = console.log) {
     await row.locator('div[role="checkbox"]').first().click({ timeout: 8000 });
     await sleep(500);
     const btn = page.locator(`div[role="button"][aria-label="${label}"]:visible`).first();
-    if (label === 'Archive' && !(await btn.count())) { await row.locator('div[role="checkbox"]').first().click().catch(() => {}); return; } // not in the inbox: already archived
+    if (/^(Archive|Mark as read|Mark as unread)$/.test(label) && !(await btn.count())) { await row.locator('div[role="checkbox"]').first().click().catch(() => {}); return; } // not in the inbox: already archived
     await btn.click({ timeout: 8000 });
     await sleep(900);
   }
@@ -320,25 +325,32 @@ export async function makeWebBackend(cfg, log = console.log) {
     }
     return (await readRowsOn(p, Math.min(50, cfg.inboxMax))).map((r) => rowToSummary(r, 'inbox'));
   }
+  let bgPage = null, bgQ = Promise.resolve();
+  const bgRun = (fn) => { const step = async () => { try { if (!bgPage || bgPage.isClosed()) { bgPage = await ctx.newPage(); bgPage.setDefaultTimeout(20000); } return await fn(bgPage); } catch (e) { if (crashed(e)) bgPage = null; throw e; } }; const p = bgQ.then(step, step); bgQ = p.catch(() => {}); return p; };
+  // a row seen by a quick look (watcher / Sent) becomes the current knowledge about that conversation
+  const remember = (list) => { for (const s of list) { const prev = rows.get(s.id); if (prev && s.flags[0] === 'sent' && prev.flags.includes('inbox')) { prev.flags = [...new Set([...prev.flags, 'sent'])]; continue; } rows.set(s.id, { ...s, flags: [...new Set([...s.flags, ...((prev && prev.flags) || [])])] }); } return list; };
   const ownPart = (b) => String(b || '').split(/\n\nOn .{5,120} wrote:\n/)[0].trimEnd(); // Gmail adds its own quote when replying
 
   return {
     name: 'web', account,
-    listIds: () => run(async () => {
-      const ids = new Map();
+    listIds: () => bgRun(async (bg) => {
+      const ids = new Map(), now = new Map();
       for (const [slug, , flag] of BOXES) {
-        await go(HASH[slug]);
-        await waitView(slug);
+        await go(HASH[slug], bg);
+        await waitView(slug, bg);
         let attempt = 0;
         const max = Math.min(50, slug === 'inbox' ? cfg.inboxMax : slug === 'sent' ? cfg.sentMax : cfg.starMax);
-        let rs = await readRows(max);
+        let rs = await readRowsOn(bg, max);
         // a half-loaded inbox must never be published (it would make real mail vanish): look again, and give up for this cycle if still short
-        while (slug === 'inbox' && rs.length < 5 && (lastInbox >= 20) && attempt < 3) { attempt++; await sleep(3000); await go(HASH[slug]); await waitView(slug); rs = await readRows(max); }
+        while (slug === 'inbox' && rs.length < 5 && (lastInbox >= 20) && attempt < 3) { attempt++; await sleep(3000); await go(HASH[slug], bg); await waitView(slug, bg); rs = await readRowsOn(bg, max); }
         if (slug === 'inbox' && rs.length < 5 && lastInbox >= 20) throw new Error('The inbox did not load completely - trying again next cycle');
         if (slug === 'inbox') lastInbox = rs.length;
         if (slug === 'inbox') unreadCount = rs.filter((r) => r.unread).length;
-        for (const r of rs) { const s = rowToSummary(r, flag); const prev = rows.get(r.id); if (prev && !s.flags.includes(prev.flags[0])) s.flags.push(prev.flags[0]); s.flags = [...new Set(s.flags)]; rows.set(r.id, s); if (!ids.has(r.id)) ids.set(r.id, s.h); }
+        // a conversation in two boxes keeps the first box's line (inbox before sent) and collects both flags
+        for (const r of rs) { const s = rowToSummary(r, flag); const prev = now.get(r.id); if (prev) prev.flags = [...new Set([...prev.flags, ...s.flags])]; else now.set(r.id, s); }
       }
+      for (const [id, s] of now) { rows.set(id, s); ids.set(id, s.h); }
+      at('listIds done');
       return ids;
     }),
     fetchThread: (id) => run(async () => {
@@ -350,12 +362,13 @@ export async function makeWebBackend(cfg, log = console.log) {
         msgid: '', refs: '', unread: false, labels: (t.me && m.email && m.email.toLowerCase() === t.me) ? ['SENT'] : ['INBOX'], text: (m.text || '').slice(0, 60000), html: '', atts: [...(m.atts || []), ...((m.inl || []).filter((x) => !(m.atts || []).some((a) => a.url === x.url)).map((x, i) => ({ name: x.name || ('image-' + (i + 1) + '.jpg'), mime: mimeOf(x.name), url: x.url, sizeText: '' })))].slice(0, 12).map((a) => ({ name: decName(a.name), mime: a.mime, url: a.url, size: sizeOf(a.sizeText) })), snippet: (m.text || '').replace(/\s+/g, ' ').slice(0, 100),
       }));
       const last = msgs[msgs.length - 1];
-      const summary = { ...base, id, h: base.h || String(last.date), subject: t.subject || base.subject || '(no subject)', n: msgs.length, date: last.date || base.date || Date.now(), snippet: base.snippet || last.snippet, from: base.from || last.from, unread: !!base.unread, flags: base.flags || ['inbox'], att: !!base.att };
-      return { summary, detail: { id, h: summary.h, subject: summary.subject, msgs, flags: summary.flags, rev: 2 } };
+      if (openedUnread) { openedUnread = false; run(() => listAction(id, 'Mark as unread')).catch((e) => log('keep unread', String(e.message).split('\n')[0].slice(0, 80))); } // reading it here must not mark it read
+      const summary = { ...base, id, h: base.h || String(last.date), subject: t.subject || base.subject || '(no subject)', n: msgs.length, date: last.date || base.date || Date.now(), snippet: base.snippet || last.snippet, from: base.from || last.from, unread: !!base.unread, flags: base.flags || ['all'], att: !!base.att };
+      return { summary, detail: { id, h: summary.h, c: summary.c || '', subject: summary.subject, msgs, flags: summary.flags, rev: 2 } };
     }),
     unread: async () => unreadCount,
     summaryOf: (id) => rows.get(id),
-    mark: (id, read) => run(async () => { if (read) return; await listAction(id, 'Mark as unread'); }),
+    mark: (id, read) => run(() => (read ? listAction(id, 'Mark as read').catch(() => {}) : listAction(id, 'Mark as unread'))),
     archive: (id) => run(() => listAction(id, 'Archive')),
     spam: (id) => run(() => listAction(id, 'Report spam')),
     download: (url) => run(async () => { const r = await ctx.request.get(url, { timeout: 90000, maxRedirects: 8 }); if (!r.ok()) throw new Error('Gmail answered ' + r.status() + ' for the attachment'); return Buffer.from(await r.body()); }),
@@ -391,8 +404,8 @@ export async function makeWebBackend(cfg, log = console.log) {
       return (await readRows(25)).map((r) => rowToSummary(r, 'all'));
     }),
     suggest: (q) => dirRun(async (d) => { try { return await suggestOn(d, q); } catch (e) { if (crashed(e)) { d.page = null; return suggestOn(d, q); } throw e; } }),
-    watch: () => watchRun(async () => { try { return await watchOnce(); } catch (e) { if (crashed(e)) watchPage = null; throw e; } }),
-    quick: (slug) => watchRun(async () => { try { return await quickBoxOnce(slug); } catch (e) { if (crashed(e)) watchPage = null; throw e; } }),
+    watch: () => watchRun(async () => { try { return remember(await watchOnce()); } catch (e) { if (crashed(e)) watchPage = null; throw e; } }),
+    quick: (slug) => watchRun(async () => { try { return remember(await quickBoxOnce(slug)); } catch (e) { if (crashed(e)) watchPage = null; throw e; } }),
     _progress: () => lastProgress,
     _where: () => `${where}; url=${(() => { try { return page.url().replace(/\/mail\/u\/0\/?/, '/').slice(0, 70); } catch { return '?'; } })()}`,
     close: () => ctx.close(),

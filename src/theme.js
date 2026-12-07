@@ -16,4 +16,4 @@ export const LISTW = 400;
 const AV = ['#D93025', '#E8710A', '#1E8E3E', '#1A73E8', '#9334E6', '#129EAF', '#B80672', '#5F6368', '#C26401', '#188038'];
 export const avatarColor = (s = '') => { let h = 0; for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0; return AV[h % AV.length]; };
 
-export const UI_REV = 'v11 · real attachments'; // shown in the account sheet (tap your picture) so the installed build can be told apart
+export const UI_REV = 'v12 · saved on device'; // shown in the account sheet (tap your picture) so the installed build can be told apart

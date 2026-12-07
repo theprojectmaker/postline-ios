@@ -39,6 +39,13 @@ export function matchContacts(contacts, q, limit = 6, skip = []) {
   }
   return out;
 }
+/** Splits a message into what was written now and the quoted older mail under it (Gmail hides that behind "•••"). */
+export function splitQuote(text = '') {
+  const s = String(text);
+  const m = s.match(/(^|\n)[ \t]*(On [^\n]{5,160}(\n[^\n]{0,80})? wrote:|-{5,} ?Forwarded message ?-{5,}|>[^\n]*(\n>[^\n]*){2,})/);
+  if (!m || !s.slice(0, m.index).trim()) return [s.trim(), ''];
+  return [s.slice(0, m.index).trim(), s.slice(m.index).trim()];
+}
 export const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 export const rePrefix = (s = '') => (/^re:/i.test(s) ? s : 'Re: ' + s);
 export const fwdPrefix = (s = '') => (/^fwd?:/i.test(s) ? s : 'Fwd: ' + s);

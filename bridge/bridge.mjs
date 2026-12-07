@@ -42,7 +42,7 @@ async function startBackend() {
 }
 
 // ---- people directory: addresses seen in mail + the school directory crawled through Gmail's suggestions
-const addrRe = /"?([^",<>;]*?)"?s*<([^<>s]+@[^<>s]+)>|([w.+-]+@[w-]+(?:.[w-]+)+)/g;
+const addrRe = /"?([^",<>;]*?)"?\s*<([^<>\s]+@[^<>\s]+)>|([\w.+-]+@[\w-]+(?:\.[\w-]+)+)/g;
 function harvest(text) {
   let n = 0; if (!text) return n;
   for (const m of String(text).matchAll(addrRe)) {
@@ -56,7 +56,7 @@ function harvest(text) {
 const S = (() => { try { return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')); } catch { return {}; } })();
 S.push ||= {}; S.notified ||= {}; S.pushSince ||= Date.now();
 S.contacts ||= {}; S.crawl ||= { q: 'abcdefghijklmnopqrstuvwxyz'.split(''), done: 0 }; S.cver ||= 0; S.cparts ||= 0;
-S.threads ||= {}; S.sums ||= {}; S.done ||= {}; S.ver ||= 0; S.parts ||= 0; S.written ||= {};
+S.threads ||= {}; S.fails ||= {}; S.sums ||= {}; S.done ||= {}; S.ver ||= 0; S.parts ||= 0; S.written ||= {};
 const save = () => fs.writeFileSync(STATE_FILE, JSON.stringify(S));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -93,44 +93,40 @@ async function sync(wanted = []) {
   const T0 = Date.now();
   const ids = await mail.listIds();
   const tList = Date.now() - T0;
-  for (const w of wanted) if (!ids.has(w)) ids.set(w, '');
-  const changed = [...ids.entries()].filter(([id, h]) => wanted.includes(id) || !S.threads[id] || S.threads[id] !== h);
   const removed = Object.keys(S.sums).filter((id) => !ids.has(id));
   const writes = [];
   let fetchedNow = 0;
-  let touched = removed.length > 0;
-  const rankOf = (id) => [...ids.keys()].indexOf(id);
-  await pool(changed, 4, async ([id, h]) => {
-    const must = wanted.includes(id), nice = S.written[id] || rankOf(id) < cfg.prewarm;
-    if (mail.summaryOf && !must && (!nice || fetchedNow >= 8) && mail.summaryOf(id)) { S.sums[id] = mail.summaryOf(id); S.threads[id] = h; touched = true; return; } // list line is enough until it is opened
+  let touched = removed.length > 0, lines = 0;
+  for (const id of ids.keys()) { // the list lines first: new, read, starred, archived
+    const s = mail.summaryOf && mail.summaryOf(id), prev = S.sums[id];
+    if (s && (!prev || prev.h !== s.h || String(prev.flags) !== String(s.flags) || prev.who !== s.who)) { S.sums[id] = { ...(prev || {}), ...s, n: s.n }; harvest(s.from); touched = true; lines++; }
+  }
+  for (const id of removed) { delete S.sums[id]; delete S.threads[id]; delete S.written[id]; }
+  if (touched) await publishListNow();
+  // then the conversation texts, so the app has them before they are opened: asked-for first, then a few out-of-date ones per round
+  const verOf = (id) => (S.sums[id] && S.sums[id].c) || (S.sums[id] && S.sums[id].h) || '1';
+  const stale = [...ids.keys()].slice(0, Math.max(cfg.prewarm, 20)).filter((id) => !wanted.includes(id) && S.sums[id] && S.written[id] !== verOf(id) && !(S.fails[id] && S.fails[id].v === verOf(id) && S.fails[id].n >= 3));
+  const changed = [...wanted, ...stale.slice(0, 3)].map((id) => [id]);
+  await pool(changed, 1, async ([id]) => {
     fetchedNow++;
     let r;
     try { r = await detailRecord(id); }
     catch (e) {
-      if (/404|not found/i.test(e.message)) { delete S.sums[id]; touched = true; return; }
       if (/browser has been closed|context or browser|Target page, context/i.test(e.message)) throw e;
       log('skipping one conversation:', String(e.message).split('\n')[0].slice(0, 90));
-      if (mail.summaryOf && mail.summaryOf(id)) { S.sums[id] = mail.summaryOf(id); touched = true; } // still show it from its list line
+      S.fails[id] = { v: verOf(id), n: S.fails[id] && S.fails[id].v === verOf(id) ? S.fails[id].n + 1 : 1 };
       return;
     }
     const { summary, item } = r;
     harvest(summary.from);
-    S.sums[id] = summary; S.threads[id] = summary.h; touched = true;
-    if (wanted.includes(id) || S.written[id] || rankOf(id) < cfg.prewarm) { writes.push(item); S.written[id] = 1; }
+    writes.push(item); S.written[id] = summary.c || summary.h; delete S.fails[id];
+    if (S.sums[id] && S.sums[id].n !== summary.n) { S.sums[id].n = summary.n; touched = true; }
   });
-  for (const id of removed) { delete S.sums[id]; delete S.threads[id]; }
-  if (!touched && S.ver) return 0;
   if (writes.length) await ck.save(writes);
-  const list = Object.values(S.sums).sort((a, b) => b.date - a.date);
-  const json = ck.pack(list);
-  const ver = Date.now(), parts = Math.max(1, Math.ceil(json.length / PART));
-  await ck.save(Array.from({ length: parts }, (_, i) => ({ name: `pl-list-${i}`, json: json.slice(i * PART, (i + 1) * PART), ver })));
-  S.ver = ver; S.parts = parts;
   info.unread = await mail.unread();
-  await notifyNew();
-  save(); await publishState();
-  log(`timing: lists ${Math.round(tList / 1000)}s, conversations ${fetchedNow} in ${Math.round((Date.now() - T0 - tList) / 1000)}s`);
-  log(`sync: ${changed.length} changed, ${removed.length} removed, ${writes.length} conversations written, ${list.length} in list`);
+  if (touched || !S.ver) { await publishListNow(); await notifyNew(); }
+  save();
+  if (lines || removed.length || writes.length) log(`sync: ${lines} lines, ${removed.length} removed, ${writes.length} conversations written (lists ${Math.round(tList / 1000)}s, total ${Math.round((Date.now() - T0) / 1000)}s)`);
   return changed.length;
 }
 
@@ -152,7 +148,7 @@ async function notifyNew() {
   const out = [];
   for (const t of Object.values(S.sums)) {
     if (!t.unread || !(t.flags || []).includes('inbox') || t.date <= S.pushSince) continue;
-    const key = t.id + ':' + t.n; if (S.notified[key]) continue;
+    const key = t.id + ':' + t.date; if (S.notified[key]) continue;
     S.notified[key] = Date.now();
     if (account && String(t.from || '').toLowerCase().includes(account)) continue; // my own message
     out.push({ title: nameOf(t.from), body: (t.subject || '(no subject)') + (t.snippet ? ' — ' + t.snippet.slice(0, 90) : ''), data: { kind: 'mail', id: t.id } });
@@ -252,7 +248,7 @@ async function execute(op) {
     case 'trash': await mail.trash(op.th); return { mail: true };
     case 'star': await mail.star(op.th, !!op.on); return { mail: true };
     case 'open': { // fetch just this conversation now (the full mailbox read comes later), so it opens in a couple of seconds
-      try { const r = await detailRecord(op.th); await ck.save([r.item]); S.threads[op.th] = r.summary.h; S.written[op.th] = 1; harvest(r.summary.from); return { res: { opened: 1 } }; }
+      try { const r = await detailRecord(op.th); await ck.save([r.item]); S.written[op.th] = r.summary.c || r.summary.h; harvest(r.summary.from); return { res: { opened: 1 } }; }
       catch (e) { if (/browser has been closed|context or browser|Target page, context/i.test(e.message)) throw e; return { want: [op.th] }; } // fall back to the full sync
     }
     case 'refresh': return { mail: true };
@@ -351,19 +347,22 @@ async function publishListNow() {
 }
 // the full text of a just-arrived conversation is written right after its list line, so opening it does not wait for the next sync
 let prefetching = false;
+const toFetch = [];
 async function prefetch(ids) {
-  if (prefetching || !ids.length) return;
+  for (const id of ids) if (!toFetch.includes(id)) toFetch.push(id);
+  if (prefetching) return;
   prefetching = true;
-  try {
-    for (const id of ids) {
+  while (toFetch.length) {
+    const id = toFetch.shift();
+    try {
       const t0 = Date.now(); const r = await detailRecord(id);
       await ck.save([r.item]);
-      S.threads[id] = r.summary.h; S.written[id] = 1; harvest(r.summary.from);
+      S.written[id] = r.summary.c || r.summary.h; harvest(r.summary.from);
       log(`live: conversation ${id.slice(-6)} ready in ${Date.now() - t0} ms`);
-    }
-    save();
-  } catch (e) { log('prefetch', String(e.message).split('\n')[0].slice(0, 90)); }
-  finally { prefetching = false; }
+    } catch (e) { log('prefetch', String(e.message).split('\n')[0].slice(0, 90)); }
+  }
+  save();
+  prefetching = false;
 }
 async function watchLoop() {
   if (!mail.watch) return;
@@ -380,7 +379,7 @@ async function watchLoop() {
         for (const r of rows) {
           const prev = S.sums[r.id];
           if (prev && prev.h === r.h) continue;
-          if (r.unread && (!prev || (prev.n || 1) !== (r.n || 1))) fresh.push(r.id);
+          if (!prev || prev.c !== r.c) fresh.push(r.id);
           S.sums[r.id] = { ...(prev || {}), ...r, flags: [...new Set([...(r.flags || []), ...((prev && prev.flags) || [])])], n: Math.max(r.n || 1, (prev && prev.n) || 1) };
           harvest(r.from); changed++;
         }
@@ -400,6 +399,7 @@ const mergeRows = (rows) => {
   let changed = 0;
   for (const r of rows) {
     const prev = S.sums[r.id];
+    if (prev && (prev.flags || []).includes('inbox') && (r.flags || [])[0] === 'sent') { if (!prev.flags.includes('sent')) { prev.flags.push('sent'); changed++; } continue; } // the inbox line wins
     if (prev && prev.h === r.h && (r.flags || []).every((f) => (prev.flags || []).includes(f))) continue;
     S.sums[r.id] = { ...(prev || {}), ...r, flags: [...new Set([...(r.flags || []), ...((prev && prev.flags) || [])])], n: Math.max(r.n || 1, (prev && prev.n) || 1) };
     harvest(r.from); changed++;
@@ -421,7 +421,7 @@ async function refreshSent() {
 }
 async function opsLoop() {
   for (;;) {
-    await sleep(500);
+    await sleep(250);
     if (opsBusy || fs.existsSync(path.join(here, 'PAUSE'))) continue;
     opsBusy = true;
     try {
@@ -442,7 +442,7 @@ async function tick(force) {
   publishing = true;
   try {
     const want = wantQueue.splice(0), mail = syncNeeded; syncNeeded = false;
-    if (force || mail || want.length || Date.now() - (S.lastSync || 0) > 12000) { await sync(want); S.lastSync = Date.now(); save(); }
+    if (force || mail || want.length || Date.now() - (S.lastSync || 0) > 20000) { await sync(want); S.lastSync = Date.now(); save(); }
     if (Date.now() - lastPublish > 40000) await publishState(); // heartbeat so the app can tell the PC is alive
   } catch (e) {
     log('ERROR', e.message);

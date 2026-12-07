@@ -94,6 +94,17 @@ export async function readThread(cfg, id) {
   return { ...unseal(cfg.k, rec.fields.json.value), _ver: Number(rec.fields.updatedAt && rec.fields.updatedAt.value) || 0 };
 }
 
+/** Several conversations at once (used to keep copies on the device). Missing ones are left out. */
+export async function readThreads(cfg, ids) {
+  const recs = await lookup(cfg, ids.map((id) => `pl-t-${id}`), 45000);
+  const out = [];
+  for (const r of recs) {
+    if (!r || !r.fields || !r.fields.json) continue;
+    try { out.push(unseal(cfg.k, r.fields.json.value)); } catch { /* skip */ }
+  }
+  return out;
+}
+
 /** A directory-suggestion answer the bridge wrote for request `id` (null until it exists). */
 export async function readGlobal(cfg, id) {
   const [rec] = await lookup(cfg, [`pl-g-${id}`], 30000);

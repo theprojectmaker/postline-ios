@@ -6,7 +6,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Haptics from 'expo-haptics';
 import { SEED } from './seed';
 import * as FS from 'expo-file-system/legacy';
-import { appendOps, readList, readState, readThread, readSearch, readGlobal, canUse, putBlob, getBlob } from './cloudcore';
+import { appendOps, readList, readState, readThread, readThreads, readSearch, readGlobal, canUse, putBlob, getBlob } from './cloudcore';
 import { uid } from './util';
 import * as demo from './demo';
 
@@ -36,6 +36,9 @@ const K = { contacts: 'pl.contacts', list: 'pl.list', ver: 'pl.ver', pend: 'pl.p
 const jget = async (k, d) => { try { const v = await AsyncStorage.getItem(k); return v ? JSON.parse(v) : d; } catch { return d; } };
 const jset = (k, v) => AsyncStorage.setItem(k, JSON.stringify(v)).catch(() => {});
 const ago = (ms) => Date.now() - (ms || 0);
+const KEEP = 300; // conversations saved on the device
+/** Is the saved copy still what the list line describes? (c = the message content; h also changes when it is only read/starred) */
+const isFresh = (d, sum) => !!d && (d.rev || 0) >= DETAIL_REV && (!sum || (sum.c && d.c ? d.c === sum.c : !sum.h || d.h === sum.h));
 
 export function MailProvider({ children }) {
   const cfg = useMemo(cfgFromSeed, []);
@@ -51,18 +54,52 @@ export function MailProvider({ children }) {
   const R = useRef({ cver: 0, ver: 0, pending: [], failed: [], busy: false, cfg, handled: {} });
   R.current.pending = pending; R.current.failed = failed;
   const threads = useRef({});                        // conversation cache {id: detail}
+  const index = useRef([]);                          // ids saved on the device, newest first
+  const listRef = useRef([]); listRef.current = list;
+  const [outbox, setOutbox] = useState([]);          // my replies shown in their conversation at once [{id,th,msg,failed}]
   const [, bump] = useState(0);
 
   // ---- load cache
   useEffect(() => { if (demo.isDemo()) { setList(demo.list); setStatus(demo.status); setContacts(demo.contacts); return; } (async () => {
     const [l, v, p, f, s, ct] = await Promise.all([jget(K.list, []), jget(K.ver, 0), jget(K.pend, []), jget(K.failed, []), jget(K.status, null), jget(K.contacts, { ver: 0, items: [] })]);
+    // saved conversations go into memory at start, so opening one never waits
+    (async () => { const ix = await jget(K.ths, []); index.current = [...new Set([...index.current, ...ix])];
+      for (let i = 0; i < ix.length && i < 80; i += 10) { const got = await Promise.all(ix.slice(i, i + 10).map((id) => jget(K.th + id, null))); got.forEach((d) => { if (d && d.id && !threads.current[d.id]) threads.current[d.id] = d; }); } })();
     R.current.ver = v; R.current.cver = ct.ver || 0; setContacts(ct.items || []); setFailed((f0) => f0.filter((x) => Date.now() - (x.op.ts || 0) < 1800000)); setList(l); setPending(p); setFailed(f); setStatus(s);
   })(); }, []);
   useEffect(() => { jset(K.pend, pending); }, [pending]);
   useEffect(() => { jset(K.failed, failed); }, [failed]);
 
   const stash = (id, d) => { threads.current[id] = d; AsyncStorage.setItem(K.th + id, JSON.stringify(d)).catch(() => {});
-    jget(K.ths, []).then((ix) => { const n = [id, ...ix.filter((x) => x !== id)]; n.slice(40).forEach((x) => AsyncStorage.removeItem(K.th + x).catch(() => {})); jset(K.ths, n.slice(0, 40)); }); };
+    const n = [id, ...index.current.filter((x) => x !== id)];
+    n.slice(KEEP).forEach((x) => { delete threads.current[x]; AsyncStorage.removeItem(K.th + x).catch(() => {}); });
+    index.current = n.slice(0, KEEP); jset(K.ths, index.current); };
+  const peekThread = useCallback((id) => (demo.isDemo() ? demo.thread(id) : threads.current[id] || null), []);
+
+  // keep copies of everything in the list on the device, in the background
+  const filling = useRef(false);
+  useEffect(() => {
+    if (demo.isDemo() || !canUse(cfg) || !list.length) return undefined;
+    const run = async () => {
+      if (filling.current || AppState.currentState !== 'active') return;
+      filling.current = true;
+      try {
+        const need = [];
+        for (const t of listRef.current.slice(0, 80)) {
+          if (!threads.current[t.id]) { const d = await jget(K.th + t.id, null); if (d) threads.current[t.id] = d; }
+          if (!isFresh(threads.current[t.id], t)) need.push(t.id);
+          if (need.length >= 24) break;
+        }
+        for (let i = 0; i < need.length; i += 6) {
+          const got = await readThreads(cfg, need.slice(i, i + 6));
+          for (const d of got) { const old = threads.current[d.id]; if ((d.rev || 0) >= DETAIL_REV && (!old || old.h !== d.h || old.c !== d.c || (old.msgs || []).length !== (d.msgs || []).length)) stash(d.id, d); }
+        }
+      } catch { /* next time */ } finally { filling.current = false; }
+    };
+    run();
+    const t = setInterval(run, 12000);
+    return () => clearInterval(t);
+  }, [list, cfg]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ---- the refresh cycle: state -> list when its version changed -> flush queued requests
   const flushing = useRef(false);
@@ -91,7 +128,7 @@ export function MailProvider({ children }) {
         setStatus(st); jset(K.status, st);
         if (st.ver && st.ver !== c.ver) {
           const { items, ver } = await readList(c.cfg, 'pl-list', st.parts);
-          c.ver = ver; setList(items); jset(K.list, items); jset(K.ver, ver); setOver((o) => Object.fromEntries(Object.entries(o).filter(([, v]) => v.gone && Date.now() - (v.goneAt || 0) < 180000)));
+          c.ver = ver; setList(items); jset(K.list, items); jset(K.ver, ver); setOver((o) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, v.gone && Date.now() - (v.goneAt || 0) < 180000 ? v : v.unreadAt && Date.now() - v.unreadAt < 40000 ? { unread: v.unread, unreadAt: v.unreadAt } : null]).filter(([, v]) => v)));
         }
         if (st.cver && st.cver !== c.cver) { // the people directory changed
           try { const { items, ver } = await readList(c.cfg, 'pl-contacts', st.cparts); c.cver = ver; setContacts(items); jset(K.contacts, { ver, items }); } catch { /* try next round */ }
@@ -99,7 +136,9 @@ export function MailProvider({ children }) {
         // requests the bridge has answered
         const h = st.handled || {};
         setSends((cur) => {
-          const fresh = cur.filter((s) => (s.status === 'sending' || s.status === 'queued') && h[s.id] && h[s.id].ok);
+          const fresh = cur.filter((s) => !s.threadId && (s.status === 'sending' || s.status === 'queued') && h[s.id] && h[s.id].ok);
+          const lost = cur.filter((s) => s.threadId && h[s.id] && !h[s.id].ok).map((s) => s.id);
+          if (lost.length) setOutbox((o) => o.filter((x) => !lost.includes(x.id)));
           if (fresh.length) setLocalSent((l) => [...l, ...fresh.map((s) => ({ id: 'local-' + s.id, h: 'local', subject: s.subject || '(no subject)', from: s.to || '', snippet: String(s.body || '').replace(/\s+/g, ' ').slice(0, 100), date: Date.now(), unread: false, n: 1, flags: ['sent'], att: false }))]);
           return cur.map((s) => ((s.status === 'sending' || s.status === 'queued') && h[s.id] ? { ...s, status: h[s.id].ok ? 'sent' : 'failed', err: h[s.id].err } : s));
         });
@@ -170,59 +209,62 @@ export function MailProvider({ children }) {
       setSends((c) => c.map((x) => (x.id === id ? { ...x, uploading: false } : x)));
     } catch (e) { setSends((c) => c.map((x) => (x.id === id ? { ...x, status: 'failed', err: 'Could not upload the attachment: ' + String(e.message || e).slice(0, 80) } : x))); }
   }, [enqueue]);
-  const openAttachment = useCallback(async (a, onStatus = () => {}) => {
+  const openAttachment = useCallback(async (a, onStatus = () => {}, key = '') => {
     if (demo.isDemo()) throw new Error('Attachments are not available in the preview');
+    const clean = (x) => String(x || '').replace(/[^\w.\- ]+/g, '_');
+    const dir = key ? FS.documentDirectory + 'att/' + clean(key).slice(-80) + '/' : FS.cacheDirectory;
+    const saved = dir + (key ? '' : Date.now() + '-') + clean(a.name || 'attachment');
+    if (key) { const i = await FS.getInfoAsync(saved).catch(() => null); if (i && i.exists) return { uri: saved, mime: a.mime || '', name: clean(a.name || 'attachment') }; }
     const id = enqueue({ t: 'att', url: a.url, name: a.name, mime: a.mime });
-    onStatus('Fetching from Gmail…');
+    onStatus('Downloading…');
     let h = null;
     for (let i = 0; i < 160 && !h; i++) { await sleep(600); h = R.current.handled[id]; }
     if (!h) throw new Error('No answer from the server');
     if (!h.ok) throw new Error(h.err || 'Could not get the attachment');
     onStatus('Downloading…');
     const b64 = await getBlob(R.current.cfg, id, h.parts, (n, m) => onStatus('Downloading ' + n + '/' + m + '…'));
-    const safe = String(h.name || a.name || 'attachment').replace(/[^\w.\- ]+/g, '_');
-    const uri = FS.cacheDirectory + Date.now() + '-' + safe;
-    await FS.writeAsStringAsync(uri, b64, { encoding: 'base64' });
-    return { uri, mime: h.mime || a.mime || '', name: safe };
+    if (key) await FS.makeDirectoryAsync(dir, { intermediates: true }).catch(() => {});
+    await FS.writeAsStringAsync(saved, b64, { encoding: 'base64' });
+    return { uri: saved, mime: h.mime || a.mime || '', name: clean(a.name || 'attachment') };
   }, [enqueue]);
 
   const act = useMemo(() => ({
-    markRead: (id, read) => enqueue({ t: 'mark', th: id, read }, { id, patch: { unread: !read } }),
+    markRead: (id, read) => enqueue({ t: 'mark', th: id, read }, { id, patch: { unread: !read, unreadAt: Date.now() } }),
     archive: (id) => defer({ t: 'archive', th: id }, 'Conversation archived', id),
     trash: (id) => defer({ t: 'trash', th: id }, 'Moved to Trash', id),
     archiveNow: (id) => enqueue({ t: 'archive', th: id }, { id, patch: { gone: 'archive', goneAt: Date.now() } }),
     trashNow: (id) => enqueue({ t: 'trash', th: id }, { id, patch: { gone: 'trash', goneAt: Date.now() } }),
     spam: (id) => enqueue({ t: 'spam', th: id }, { id, patch: { gone: 'archive', goneAt: Date.now() } }),
     star: (id, on) => enqueue({ t: 'star', th: id, on }, { id, patch: { star: on } }),
-    send: (m) => { const { files = [], ...rest } = m; let id; if (files.length && !demo.isDemo()) { id = uid(); uploadSend(id, rest, files); } else id = enqueue({ t: 'send', ...rest }); setSends((c) => [...c, { id, to: m.to || m.bcc, subject: m.subject, body: m.body, status: 'sending', uploading: files.length > 0 && !demo.isDemo() }]); if (demo.isDemo()) setTimeout(() => setSends((c) => c.map((x) => (x.id === id ? { ...x, status: 'sent' } : x))), 3500); return id; },
+    send: (m) => { const { files = [], ...rest } = m; let id; if (files.length && !demo.isDemo()) { id = uid(); uploadSend(id, rest, files); } else id = enqueue({ t: 'send', ...rest }); setSends((c) => [...c, { id, to: m.to || m.bcc, subject: m.subject, body: m.body, status: 'sending', threadId: m.threadId, uploading: files.length > 0 && !demo.isDemo() }]);
+      if (m.threadId) { const text = String(m.body || '').split(/\n\nOn .{5,120} wrote:\n/)[0].trim(); setOutbox((o) => [...o, { id, th: m.threadId, msg: { id: 'local-' + id, from: 'me', to: m.to || '', cc: m.cc || '', date: Date.now(), labels: ['SENT'], text, snippet: text.replace(/\s+/g, ' ').slice(0, 100), atts: [] } }]); }
+      if (demo.isDemo()) setTimeout(() => setSends((c) => c.map((x) => (x.id === id ? { ...x, status: 'sent' } : x))), 3500); return id; },
     syncNow: () => enqueue({ t: 'refresh' }),
     diag: (msg) => { if (!demo.isDemo()) enqueue({ t: 'diag', msg: String(msg).slice(0, 160) }); }, // lets the server log what this phone is doing (troubleshooting)
     pushTest: () => enqueue({ t: 'pushtest' }),
   }), [enqueue, defer, uploadSend]);
 
   // ---- conversations: cache first, then iCloud; when the bridge has not written it yet, ask for it and wait
-  const loadThread = useCallback(async (id, { signal } = {}) => {
-    if (demo.isDemo()) { if (/[?&]slow/.test(location.search)) await new Promise((r) => setTimeout(r, 20000)); return demo.thread(id); } // ?slow: preview of the loading screen
-    const cached = threads.current[id] || await jget(K.th + id, null);
-    if (cached) threads.current[id] = cached;
-    const want = (list.find((x) => x.id === id) || {}).h;
-    if (cached && (cached.rev || 0) >= DETAIL_REV && (!want || cached.h === want)) return cached;
-    let asked = false, best = cached;
-    if (!cached || (cached.rev || 0) < DETAIL_REV) { asked = true; enqueue({ t: 'open', th: id }); } // ask at once, then watch for the answer
-    for (let i = 0; i < 60; i++) {
+  const loadThread = useCallback(async (id, { signal, onData = () => {} } = {}) => {
+    if (demo.isDemo()) { if (/[?&]slow/.test(location.search)) await sleep(20000); return demo.thread(id); } // ?slow: preview of the loading screen
+    const sum = () => listRef.current.find((x) => x.id === id);
+    let best = threads.current[id] || await jget(K.th + id, null);
+    if (best) { threads.current[id] = best; onData(best); }
+    if (isFresh(best, sum())) return best;
+    let asked = false;
+    for (let i = 0; i < 70; i++) {
       if (signal && signal.aborted) return best;
       try {
         const t = await readThread(R.current.cfg, id);
-        if (t && (t.rev || 0) >= DETAIL_REV) { best = t; if (!want || t.h === want) { stash(id, t); return t; } }
-        else if (t && !best) best = t; // an old-format copy: show it only if the server never refreshes it
-      } catch (e) { if (best) return best; }
-      if (i === 0 && best && best !== cached) { /* stale copy is on screen already */ }
-      if (!asked) { asked = true; enqueue({ t: 'open', th: id }); }
-      if (best && i >= 14) { stash(id, best); return best; }
-      await new Promise((r) => setTimeout(r, 900));
+        if (t && (!best || t.h !== best.h || t.c !== best.c || (t.rev || 0) > (best.rev || 0) || (t.msgs || []).length > (best.msgs || []).length)) { best = t; stash(id, t); onData(t); }
+        if (isFresh(t, sum())) return t;
+      } catch { /* try again */ }
+      if (!asked && (!best || i >= 2)) { asked = true; enqueue({ t: 'open', th: id }); } // the server may already be writing it
+      if (best && i >= 20) return best;
+      await sleep(i < 10 ? 500 : 1000);
     }
     return best;
-  }, [list, enqueue]);
+  }, [enqueue]);
 
   const search = useCallback(async (q, signal) => {
     const id = enqueue({ t: 'search', q });
@@ -269,8 +311,9 @@ export function MailProvider({ children }) {
     return null;
   }, [enqueue]);
 
+  const bare = (s) => String(s || '').replace(/^\s*((re|fwd?):\s*)+/i, '').trim().toLowerCase();
   // ---- derived view of the list (optimistic overrides applied)
-  const visible = useMemo(() => [...localSent.filter((l) => Date.now() - l.date < 120000 && !list.some((t) => (t.flags || []).includes('sent') && t.subject === l.subject && t.date >= l.date - 180000)), ...list].map((t) => {
+  const visible = useMemo(() => [...localSent.filter((l) => Date.now() - l.date < 90000 && !list.some((t) => (t.flags || []).includes('sent') && bare(t.subject) === bare(l.subject) && t.date >= l.date - 180000)), ...list].map((t) => {
     const o = over[t.id]; if (!o) return t;
     const flags = o.star === undefined ? t.flags : (o.star ? [...new Set([...(t.flags || []), 'star'])] : (t.flags || []).filter((f) => f !== 'star'));
     const fl = o.gone === 'archive' ? flags.filter((f) => f !== 'inbox') : flags;
@@ -280,7 +323,7 @@ export function MailProvider({ children }) {
   const online = demo.isDemo() || !!(status && ago(status.ts) < 150000);
   const value = { contacts, suggestRemote, sends, clearSend: (id) => setSends((c) => c.filter((s) => s.id !== id)), cfg: cfg || (demo.isDemo() ? { demo: 1 } : null), list: visible, status, net, online, pending, failed, dismissFailed: (id) => setFailed((c) => c.filter((f) => f.op.id !== id)),
     retryFailed: (f) => { setFailed((c) => c.filter((x) => x.op.id !== f.op.id)); { const { id, ts, ...rest } = f.op; enqueue(rest); }; },
-    undo, undoLast, openAttachment,
+    undo, undoLast, openAttachment, outbox, peekThread,
     refresh, act, loadThread, search, bump: () => bump((x) => x + 1) };
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }
