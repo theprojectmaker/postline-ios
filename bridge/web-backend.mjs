@@ -27,7 +27,8 @@ export async function makeWebBackend(cfg, log = console.log) {
   async function fresh() { try { await page.close(); } catch { /* gone */ } page = await ctx.newPage(); page.setDefaultTimeout(20000); }
   const crashed = (e) => /crash|closed|Target page|Navigation failed/i.test(String(e && e.message));
   // one thing at a time on the one page; a crashed tab is replaced and the step retried once
-  const run = (fn) => { const step = async () => { try { return await fn(); } catch (e) { if (!crashed(e)) throw e; log('page crashed, opening a fresh tab'); await fresh(); return fn(); } }; const p = queue.then(step, step); queue = p.catch(() => {}); return p; };
+  let born = Date.now();
+  const run = (fn) => { const step = async () => { if (Date.now() - born > 60 * 60000) { born = Date.now(); await fresh(); } try { return await fn(); } catch (e) { if (!crashed(e)) throw e; log('page crashed, opening a fresh tab'); await fresh(); return fn(); } }; const p = queue.then(step, step); queue = p.catch(() => {}); return p; };
   const shot = async (n) => { try { await page.screenshot({ path: path.join(here, `last-${n}.png`) }); } catch { /* ignore */ } };
 
   let where = 'idle', lastProgress = Date.now();
@@ -293,9 +294,11 @@ export async function makeWebBackend(cfg, log = console.log) {
   }
   // ---- live watcher: its own tab parked on the whole inbox; Gmail's Refresh button is pressed every couple of seconds and the rows read
   // straight away, so a new message is noticed in about 2-4 seconds without touching the busy main tab
-  let watchPage = null;
+  let watchPage = null, watchBorn = 0;
   async function ensureWatch() {
-    if (watchPage && !watchPage.isClosed()) return watchPage;
+    if (watchPage && !watchPage.isClosed() && Date.now() - watchBorn < 30 * 60000) return watchPage;
+    if (watchPage) await watchPage.close().catch(() => {});
+    watchBorn = Date.now();
     watchPage = await ctx.newPage(); watchPage.setDefaultTimeout(15000);
     await watchPage.goto(BASE + HASH.inbox, { waitUntil: 'domcontentloaded' });
     if (isLogin(watchPage.url())) throw Object.assign(new Error('Not signed in to Gmail'), { fatal: true });
@@ -325,8 +328,8 @@ export async function makeWebBackend(cfg, log = console.log) {
     }
     return (await readRowsOn(p, Math.min(50, cfg.inboxMax))).map((r) => rowToSummary(r, 'inbox'));
   }
-  let bgPage = null, bgQ = Promise.resolve();
-  const bgRun = (fn) => { const step = async () => { try { if (!bgPage || bgPage.isClosed()) { bgPage = await ctx.newPage(); bgPage.setDefaultTimeout(20000); } return await fn(bgPage); } catch (e) { if (crashed(e)) bgPage = null; throw e; } }; const p = bgQ.then(step, step); bgQ = p.catch(() => {}); return p; };
+  let bgPage = null, bgBorn = 0, bgQ = Promise.resolve();
+  const bgRun = (fn) => { const step = async () => { try { if (bgPage && Date.now() - bgBorn > 30 * 60000) { await bgPage.close().catch(() => {}); bgPage = null; } if (!bgPage || bgPage.isClosed()) { bgBorn = Date.now(); bgPage = await ctx.newPage(); bgPage.setDefaultTimeout(20000); } return await fn(bgPage); } catch (e) { if (crashed(e)) bgPage = null; throw e; } }; const p = bgQ.then(step, step); bgQ = p.catch(() => {}); return p; };
   // a row seen by a quick look (watcher / Sent) becomes the current knowledge about that conversation
   const remember = (list) => { for (const s of list) { const prev = rows.get(s.id); if (prev && s.flags[0] === 'sent' && prev.flags.includes('inbox')) { prev.flags = [...new Set([...prev.flags, 'sent'])]; continue; } rows.set(s.id, { ...s, flags: [...new Set([...s.flags, ...((prev && prev.flags) || [])])] }); } return list; };
   const ownPart = (b) => String(b || '').split(/\n\nOn .{5,120} wrote:\n/)[0].trimEnd(); // Gmail adds its own quote when replying
