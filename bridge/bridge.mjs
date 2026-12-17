@@ -325,7 +325,7 @@ async function processOps() {
     let rec2;
     try { const r = await execute(op); rec2 = { ok: true, ts: Date.now(), res: r.res }; if (r.mail) mail = true; if (r.want) want.push(...r.want); log('op ok', op.t, op.id); }
     catch (e) {
-      const transient = /browser has been closed|context or browser|Target page, context|Timeout|Navigation|net::|crash/i.test(e.message);
+      const transient = /browser has been closed|context or browser|Target page, context|Timeout|in time|Navigation|net::|crash/i.test(e.message);
       S.tries = S.tries || {}; S.tries[op.id] = (S.tries[op.id] || 0) + 1;
       if (transient && S.tries[op.id] < 4) { log('op will retry', op.t, op.id, '(' + S.tries[op.id] + ')', String(e.message).split('\n')[0].slice(0, 80)); save(); await sleep(1500); continue; }
       rec2 = { ok: false, err: String(e.message).split('\n')[0].slice(0, 160), ts: Date.now() }; log('op FAILED', op.t, op.id, String(e.message).split('\n')[0]);
@@ -504,10 +504,11 @@ async function opsLoop() {
   }
 }
 
+let tickAt = 0;
 async function tick(force) {
   if (fs.existsSync(path.join(here, 'PAUSE'))) return; // kill switch: create a file named PAUSE in bridge/
   if (publishing) { pendingForce ||= force; return; }
-  publishing = true;
+  publishing = true; tickAt = Date.now();
   try {
     const want = wantQueue.splice(0), mail = syncNeeded; syncNeeded = false;
     if (force || mail || want.length || Date.now() - (S.lastSync || 0) > 20000) { await sync(want); S.lastSync = Date.now(); save(); }
@@ -548,7 +549,9 @@ try { await startBackend(); } catch (e) { if (e.fatal) await needSignIn(); throw
 // hang guard: if no work cycle has finished for 4 minutes the browser is stuck - say where, then exit so the loop starts a fresh one
 if (!ONCE) setInterval(async () => {
   const idle = Date.now() - Math.max(lastTickDone, (mail._progress && mail._progress()) || 0); // no finished cycle AND no browser activity
-  if (idle <= 4 * 60000) return;
+  const stuckSync = publishing && Date.now() - tickAt > 4 * 60000; // the request loop going round does not mean the mailbox sync is
+  if (idle <= 4 * 60000 && !stuckSync) return;
+  if (running.size && idle <= 4 * 60000) return; // never in the middle of a send
   let where = ''; try { where = mail._where ? mail._where() : ''; } catch { /* ignore */ }
   log('stuck for 4 minutes (' + where + ') - restarting'); process.exit(4);
 }, 20000);

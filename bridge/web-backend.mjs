@@ -22,14 +22,17 @@ export async function makeWebBackend(cfg, log = console.log) {
     channel: 'chrome', headless: cfg.headless !== false, viewport: { width: 1400, height: 1000 }, args: ['--disable-background-mode'],
     ...(cfg.chromePath ? { executablePath: cfg.chromePath, channel: undefined } : cfg.chromium ? { channel: undefined } : {}), // chromium: Playwright's own build (Linux ARM has no Google Chrome)
   });
+  // a frozen Gmail tab never answers (page scripts have no time limit of their own), so every job gets one
+  const limit = (p, ms, what) => { let t; return Promise.race([p, new Promise((_, no) => { t = setTimeout(() => no(Object.assign(new Error(`Gmail did not confirm in time (${what})`), { frozen: true })), ms); })]).finally(() => clearTimeout(t)); };
+  const shut = (p) => limit(p.close(), 5000, 'close').catch(() => {});
   let page = ctx.pages()[0] || await ctx.newPage();
   page.setDefaultTimeout(20000);
   let queue = Promise.resolve();
-  async function fresh() { try { await page.close(); } catch { /* gone */ } page = await ctx.newPage(); page.setDefaultTimeout(20000); }
+  async function fresh() { await shut(page); page = await limit(ctx.newPage(), 20000, 'new tab'); page.setDefaultTimeout(20000); }
   const crashed = (e) => /crash|closed|Target page|Navigation failed/i.test(String(e && e.message));
   // one thing at a time on the one page; a crashed tab is replaced and the step retried once
   let born = Date.now();
-  const run = (fn) => { const step = async () => { if (Date.now() - born > 60 * 60000) { born = Date.now(); await fresh(); } try { return await fn(); } catch (e) { if (!crashed(e)) throw e; log('page crashed, opening a fresh tab'); await fresh(); return fn(); } }; const p = queue.then(step, step); queue = p.catch(() => {}); return p; };
+  const run = (fn) => { const step = async () => { if (Date.now() - born > 60 * 60000) { born = Date.now(); await fresh(); } try { return await limit(fn(), 120000, 'main tab'); } catch (e) { if (e.frozen) { log('main tab froze at ' + where + ', opening a fresh one'); await fresh(); throw e; } if (!crashed(e)) throw e; log('page crashed, opening a fresh tab'); await fresh(); return limit(fn(), 120000, 'main tab'); } }; const p = queue.then(step, step); queue = p.catch(() => {}); return p; };
   const shot = async (n) => { try { await page.screenshot({ path: path.join(here, `last-${n}.png`) }); } catch { /* ignore */ } };
 
   let where = 'idle', lastProgress = Date.now();
@@ -302,7 +305,7 @@ export async function makeWebBackend(cfg, log = console.log) {
   // ---- people search: Gmail's own recipient suggestions (includes the school directory), on a second tab so mail work is never blocked
   // three tabs share the work (each handles one query at a time), so the whole school directory can be crawled quickly
   const dirs = Array.from({ length: cfg.dirTabs || 3 }, () => ({ page: null, queue: Promise.resolve(), busy: 0 }));
-  const dirRun = (fn) => { const d = dirs.reduce((a, b) => (b.busy < a.busy ? b : a)); d.busy++; const p = d.queue.then(() => fn(d), () => fn(d)); d.queue = p.catch(() => {}).then(() => { d.busy--; }); return p; };
+  const dirRun = (fn) => { const d = dirs.reduce((a, b) => (b.busy < a.busy ? b : a)); d.busy++; const step = async () => { try { return await limit(fn(d), 75000, 'people tab'); } catch (e) { if (e.frozen) { const old = d.page; d.page = null; if (old) await shut(old); } throw e; } }; const p = d.queue.then(step, step); d.queue = p.catch(() => {}).then(() => { d.busy--; }); return p; };
   async function ensureDir(d) {
     if (d.page && !d.page.isClosed()) return d.page;
     d.page = await ctx.newPage(); d.page.setDefaultTimeout(15000);
@@ -330,16 +333,16 @@ export async function makeWebBackend(cfg, log = console.log) {
   let watchPage = null, watchBorn = 0;
   async function ensureWatch() {
     if (watchPage && !watchPage.isClosed() && Date.now() - watchBorn < 30 * 60000) return watchPage;
-    if (watchPage) await watchPage.close().catch(() => {});
+    if (watchPage) await shut(watchPage);
     watchBorn = Date.now();
-    watchPage = await ctx.newPage(); watchPage.setDefaultTimeout(15000);
+    watchPage = await limit(ctx.newPage(), 20000, 'new tab'); watchPage.setDefaultTimeout(15000);
     await watchPage.goto(BASE + HASH.inbox, { waitUntil: 'domcontentloaded' });
     if (isLogin(watchPage.url())) throw Object.assign(new Error('Not signed in to Gmail'), { fatal: true });
     await watchPage.waitForSelector('tr.zA', { timeout: 30000 }).catch(() => {});
     return watchPage;
   }
   let watchQ = Promise.resolve();
-  const watchRun = (fn) => { const p = watchQ.then(fn, fn); watchQ = p.catch(() => {}); return p; };
+  const watchRun = (fn) => { const step = async () => { try { return await limit(fn(), 90000, 'inbox tab'); } catch (e) { if (e.frozen) { log('inbox tab froze, opening a fresh one'); const old = watchPage; watchPage = null; if (old) await shut(old); } throw e; } }; const p = watchQ.then(step, step); watchQ = p.catch(() => {}); return p; };
   // quick read of another box (Sent) on the watcher tab, then back to the inbox: lets a just-sent message show up in seconds
   async function quickBoxOnce(slug) {
     const p = await ensureWatch();
@@ -366,15 +369,15 @@ export async function makeWebBackend(cfg, log = console.log) {
   function warmTab(park, { retry }) {
     let p = null, born = 0, used = 0, q = Promise.resolve();
     const ensure = async () => {
-      if (p && !p.isClosed() && Date.now() - born > 40 * 60000 && Date.now() - used > 60000) { await p.close().catch(() => {}); p = null; } // Gmail tabs grow without end
-      if (!p || p.isClosed()) { p = await ctx.newPage(); p.setDefaultTimeout(20000); born = Date.now(); await park(p); }
+      if (p && !p.isClosed() && Date.now() - born > 40 * 60000 && Date.now() - used > 60000) { await shut(p); p = null; } // Gmail tabs grow without end
+      if (!p || p.isClosed()) { p = await limit(ctx.newPage(), 20000, 'new tab'); p.setDefaultTimeout(20000); born = Date.now(); await park(p); }
       return p;
     };
     const step = async (fn) => {
-      try { return await fn(await ensure()); }
+      try { return await limit((async () => fn(await ensure()))(), 180000, 'warm tab'); }
       catch (e) {
-        const old = p; p = null; if (old) await old.close().catch(() => {});
-        if (retry && crashed(e)) return fn(await ensure());
+        const old = p; p = null; if (old) await shut(old); if (e.frozen) log('a warm tab froze at ' + where);
+        if (retry && crashed(e)) return limit((async () => fn(await ensure()))(), 120000, 'warm tab');
         throw e;
       } finally { used = Date.now(); }
     };
@@ -390,7 +393,7 @@ export async function makeWebBackend(cfg, log = console.log) {
   const discard = async (p) => { await p.locator('[aria-label^="Discard draft"]:visible').last().click({ timeout: 6000 }); await sleep(400); };
 
   let bgPage = null, bgBorn = 0, bgQ = Promise.resolve();
-  const bgRun = (fn) => { const step = async () => { try { if (bgPage && Date.now() - bgBorn > 30 * 60000) { await bgPage.close().catch(() => {}); bgPage = null; } if (!bgPage || bgPage.isClosed()) { bgBorn = Date.now(); bgPage = await ctx.newPage(); bgPage.setDefaultTimeout(20000); } return await fn(bgPage); } catch (e) { if (crashed(e)) bgPage = null; throw e; } }; const p = bgQ.then(step, step); bgQ = p.catch(() => {}); return p; };
+  const bgRun = (fn) => { const step = async () => { try { if (bgPage && Date.now() - bgBorn > 30 * 60000) { await shut(bgPage); bgPage = null; } if (!bgPage || bgPage.isClosed()) { bgBorn = Date.now(); bgPage = await limit(ctx.newPage(), 20000, 'new tab'); bgPage.setDefaultTimeout(20000); } return await limit(fn(bgPage), 150000, 'list tab'); } catch (e) { if (e.frozen && bgPage) { log('list tab froze at ' + where); await shut(bgPage); } if (crashed(e) || e.frozen) bgPage = null; throw e; } }; const p = bgQ.then(step, step); bgQ = p.catch(() => {}); return p; };
   // a row seen by a quick look (watcher / Sent) becomes the current knowledge about that conversation
   const remember = (list) => { for (const s of list) { const prev = rows.get(s.id); if (prev && s.flags[0] === 'sent' && prev.flags.includes('inbox')) { prev.flags = [...new Set([...prev.flags, 'sent'])]; continue; } rows.set(s.id, { ...s, flags: [...new Set([...s.flags, ...((prev && prev.flags) || [])])] }); } return list; };
   const ownPart = (b) => String(b || '').split(/\n\nOn .{5,120} wrote:\n/)[0].trimEnd(); // Gmail adds its own quote when replying
