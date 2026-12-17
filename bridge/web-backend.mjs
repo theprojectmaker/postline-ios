@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { here } from './config.mjs';
 
 const BASE = 'https://mail.google.com/mail/u/0/';
+const COMPOSE_BTN = 'div[gh="cb"] div[role="button"], div.T-I.T-I-KE.L3';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function loadPlaywright() {
   try { return await import('playwright-core'); } catch { /* fall back to the Classroom checker's copy */ }
@@ -94,52 +95,52 @@ export async function makeWebBackend(cfg, log = console.log) {
   let unreadCount = 0, lastInbox = 0;
 
   // Opens a conversation by clicking its row in whichever list shows it (a direct URL does not open multi-message threads).
-  let openedUnread = false;
+  const wasUnread = new Set(); // conversations that were unread when this server opened them
   const DBG = !!process.env.PL_DEBUG; let L0 = Date.now(); const lap = (l) => { if (DBG) console.log('    +' + String(Date.now() - L0).padStart(6) + 'ms', l); };
-  async function openThread(id) {
-    at('openThread'); L0 = Date.now(); openedUnread = false;
+  async function openThread(id, p = page) {
+    at('openThread'); L0 = Date.now(); wasUnread.delete(id);
     for (const slug of ['inbox', 'sent', 'starred']) {
-      if ((await page.evaluate(() => location.hash).catch(() => '')) !== HASH[slug]) { await go(HASH[slug]); await waitView(slug); }
-      const row = page.locator(`tr.zA:visible:has([data-legacy-thread-id="${id}"])`).first();
+      if ((await p.evaluate(() => location.hash).catch(() => '')) !== HASH[slug]) { await go(HASH[slug], p); await waitView(slug, p); }
+      const row = p.locator(`tr.zA:visible:has([data-legacy-thread-id="${id}"])`).first();
       lap('list ' + slug + ' ready');
       if (await row.count()) {
         lap('row found');
         await row.scrollIntoViewIfNeeded({ timeout: 2500 }).catch(() => {});
         lap('scrolled');
-        openedUnread = await row.evaluate((e) => e.classList.contains('zE')).catch(() => false);
+        if (await row.evaluate((e) => e.classList.contains('zE')).catch(() => false)) wasUnread.add(id);
         await row.click({ position: { x: 300, y: 12 }, timeout: 8000 });
         lap('clicked');
         return true;
       }
     }
-    await go('#all/' + encodeURIComponent(id));
-    return (await page.locator('h2.hP:visible').count().catch(() => 0)) > 0;
+    await go('#all/' + encodeURIComponent(id), p);
+    return (await p.locator('h2.hP:visible').count().catch(() => 0)) > 0;
   }
 
   // ---- one conversation
-  async function readThread(id) {
+  async function readThread(id, p = page) {
     at('readThread');
-    const sigOf = () => page.evaluate(() => { const v = (e) => e.offsetParent !== null; const h = [...document.querySelectorAll('h2.hP')].find(v); const b = [...document.querySelectorAll('.a3s')].find(v); return (h ? h.innerText : '') + '|' + (b ? b.innerText.slice(0, 60) : '') + '|' + document.querySelectorAll('div.adn').length; });
+    const sigOf = () => p.evaluate(() => { const v = (e) => e.offsetParent !== null; const h = [...document.querySelectorAll('h2.hP')].find(v); const b = [...document.querySelectorAll('.a3s')].find(v); return (h ? h.innerText : '') + '|' + (b ? b.innerText.slice(0, 60) : '') + '|' + document.querySelectorAll('div.adn').length; });
     const before = await sigOf().catch(() => '');
-    if (!(await openThread(id))) throw new Error('Thread not found');
+    if (!(await openThread(id, p))) throw new Error('Thread not found');
     for (let i = 0; i < 24; i++) { const now = await sigOf().catch(() => ''); if (now !== before && /|/.test(now) && now.split('|')[0]) break; await sleep(250); } // wait for THIS thread to replace the previous one
     lap('thread view replaced previous');
     await sleep(400);
     // open every collapsed message
     for (let i = 0; i < 3; i++) {
-      const btn = page.locator('[aria-label="Expand all"]:visible, span.aJ6:visible, div.kQ:visible, div.kv:visible').first();
+      const btn = p.locator('[aria-label="Expand all"]:visible, span.aJ6:visible, div.kQ:visible, div.kv:visible').first();
       if (await btn.count() === 0) break;
       await btn.click({ timeout: 1500 }).catch(() => {}); await sleep(250);
     }
     for (let i = 0; i < 40; i++) { // an attachment chip says "Scanning for viruses..." until Gmail has finished with it: wait for that (up to ~12 s)
-      const busy = await page.evaluate(() => [...document.querySelectorAll('div.adn')].some((e) => e.offsetParent !== null && /Scanning for viruses/i.test(e.innerText || ''))).catch(() => false);
+      const busy = await p.evaluate(() => [...document.querySelectorAll('div.adn')].some((e) => e.offsetParent !== null && /Scanning for viruses/i.test(e.innerText || ''))).catch(() => false);
       if (!busy) break;
       await sleep(300);
     }
     lap('expanded');
     const me = await accountEmail();
     lap('account');
-    const data = await page.evaluate(() => {
+    const data = await p.evaluate(() => {
       const v = (e) => e.offsetParent !== null;
       const subject = ([...document.querySelectorAll('h2.hP')].find(v) || {}).innerText || '';
       const msgs = [...document.querySelectorAll('div.adn[data-message-id]')].filter((e) => v(e) && e.querySelector('.a3s')).map((e) => {
@@ -150,26 +151,41 @@ export async function makeWebBackend(cfg, log = console.log) {
         const dt = e.querySelector('.g3');
         return { id: (e.closest('[data-legacy-message-id]') || e).getAttribute('data-legacy-message-id') || (e.getAttribute('data-message-id') || ''), name: from ? (from.getAttribute('name') || from.innerText) : '', email: from ? from.getAttribute('email') : '',
           to, date: dt ? (dt.getAttribute('title') || dt.innerText) : '', ...(() => {
-            if (!body) return { text: '', html: '' };
+            if (!body) return { text: '', html: '', imgs: [] };
             const chips = [...body.querySelectorAll('.aQH, .aZo, .aSH, .a6S')];
             chips.forEach((n) => { n.dataset.plDisp = n.style.display; n.style.display = 'none'; }); // keep the attachment chips out of the message text
             const strip = (t) => t.split('\n').filter((l) => !/^[>\s]*(Scanning for viruses\.\.\.|Scanned by Gmail|Add to Drive|Download)\s*$/i.test(l)).join('\n').replace(/\n{3,}/g, '\n\n').trim();
             const text = strip(body.innerText || '');
             chips.forEach((n) => { n.style.display = n.dataset.plDisp || ''; });
-            const c = body.cloneNode(true); c.querySelectorAll('.aQH, .aZo, .aSH, .a6S').forEach((n) => n.remove());
-            return { text, html: c.innerHTML };
+            const c = body.cloneNode(true); c.querySelectorAll('.aQH, .aZo, .aSH, .a6S, .ajR, .ajU, .yj6qo, script, iframe, object, embed, form, input, button, link, meta, base, svg').forEach((n) => n.remove());
+            const KEEP = new Set(['style', 'class', 'href', 'src', 'width', 'height', 'align', 'valign', 'bgcolor', 'color', 'size', 'face', 'border', 'cellpadding', 'cellspacing', 'colspan', 'rowspan', 'dir', 'alt', 'type', 'start']);
+            const imgs = [];
+            for (const n of c.querySelectorAll('*')) {
+              for (const a of [...n.attributes]) if (!KEEP.has(a.name.toLowerCase())) n.removeAttribute(a.name);
+              if (n.hasAttribute('class')) { const k = [...n.classList].filter((x) => /^(gmail_|adL$)/.test(x)); if (k.length) n.setAttribute('class', k.join(' ')); else n.removeAttribute('class'); }
+              if (n.tagName === 'A' && !/^(https?:|mailto:|tel:)/i.test(n.getAttribute('href') || '')) n.removeAttribute('href');
+              if (n.tagName === 'IMG') {
+                const u = n.src || '', w = Number(n.getAttribute('width')) || 0;
+                if (!/^https:/.test(u) || (w && w <= 2)) n.remove(); else imgs.push(u);
+              }
+            }
+            const own = c.cloneNode(true); if (!/Forwarded message/.test(text)) own.querySelectorAll('.gmail_quote, .adL').forEach((n) => n.remove());
+            const rich = !!own.querySelector('table, img, ul, ol, b, strong, i, em, u, font, h1, h2, h3, hr, a[href], [style*="background"], [style*="font-size"], [style*="color"]');
+            const html = rich ? c.innerHTML : '';
+            return { text, html: html.length <= 150000 ? html : '', imgs: html && html.length <= 150000 ? [...new Set(imgs)] : [] };
           })(),
           inl: [...e.querySelectorAll('.a3s img, .ii img')].map((i) => ({ url: i.currentSrc || i.src || '', name: i.getAttribute('data-image-name') || i.alt || '', w: i.naturalWidth || i.width || 0 })).filter((x) => /^https:\/\/mail\.google\.com\/mail\//.test(x.url) && /view=fimg|attid=/.test(x.url) && x.w >= 30).slice(0, 8),
           driveShape: [...e.querySelectorAll('*')].filter((n) => n.children.length === 0 && /^(Add to Drive|Download)$/i.test((n.innerText || '').trim())).slice(0, 2).map((n) => { const chain = []; for (let x = n; x && x !== e && chain.length < 8; x = x.parentElement) chain.push(x.tagName.toLowerCase() + '.' + String(x.className || '').split(' ').slice(0, 3).join('.') + '[' + x.getAttributeNames().filter((a) => !/^(class|style|id)$/.test(a)).join(',') + ']'); return chain.join(' < '); }),
           chipShape: [...e.querySelectorAll('.aQH, .aZo, .aSH')].slice(0, 3).map((c) => [c, ...c.querySelectorAll('*')].slice(0, 10).map((n) => n.tagName.toLowerCase() + '.' + String(n.className || '').split(' ').slice(0, 3).join('.') + '[' + n.getAttributeNames().filter((a) => !/^(class|style|id)$/.test(a)).join(',') + ']').join(' ')),
           atts: [...e.querySelectorAll('[download_url]')].map((a) => { const du = a.getAttribute('download_url') || ''; const i1 = du.indexOf(':'), i2 = du.indexOf(':', i1 + 1); return { mime: du.slice(0, i1), name: du.slice(i1 + 1, i2), url: du.slice(i2 + 1), sizeText: ((a.querySelector('.SaH, .aYp, .aQ3') || {}).innerText || '').trim() }; }).filter((x) => x.url && x.name) };
       });
-      return { subject, msgs };
+      const pics = [...document.querySelectorAll('img.ajn[data-hovercard-id]')].map((i) => ({ e: i.getAttribute('data-hovercard-id'), p: i.src }));
+      return { subject, msgs, pics };
     });
     if (DBG) for (const m of data.msgs) if (m.driveShape && m.driveShape.length && !(m.atts || []).length) console.log('    add-to-drive button without attachment:', JSON.stringify(m.driveShape));
     if (DBG) for (const m of data.msgs) if (m.chipShape && m.chipShape.length && !(m.atts || []).length) console.log('    chips without a download_url:', JSON.stringify(m.chipShape));
     lap('evaluated');
-    return { subject: data.subject, msgs: data.msgs, me };
+    return { subject: data.subject, msgs: data.msgs, pics: data.pics, me };
   }
   const mimeOf = (n) => { const e = (String(n || '').match(/\.(\w+)$/) || [])[1]; return ({ png: 'image/png', gif: 'image/gif', webp: 'image/webp', heic: 'image/heic', jpg: 'image/jpeg', jpeg: 'image/jpeg' })[String(e || '').toLowerCase()] || 'image/jpeg'; };
   const decName = (n) => { try { return decodeURIComponent(String(n)); } catch { return String(n); } };
@@ -185,7 +201,20 @@ export async function makeWebBackend(cfg, log = console.log) {
   // initial navigation (also detects "not signed in" immediately)
   await go('#inbox');
   const account = await accountEmail();
+  const accountPic = await page.evaluate(() => (document.querySelector('a[aria-label*="Google Account"] img, img.gbii') || {}).src || '').catch(() => '');
   log(`web backend ready (${account || 'account unknown'})`);
+
+  // ---- pictures inside messages: downloaded and made small here, because the phone cannot reach Google on the school Wi-Fi
+  const getBytes = async (url, max = 6e6) => { const r = await ctx.request.get(url, { timeout: 12000, maxRedirects: 6 }); if (!r.ok()) throw new Error('picture ' + r.status()); const b = Buffer.from(await r.body()); if (b.length > max) throw new Error('picture too big'); return b; };
+  const kindOf = (b) => (b[0] === 0xff && b[1] === 0xd8 ? 'image/jpeg' : b[0] === 0x89 && b[1] === 0x50 ? 'image/png' : b.toString('latin1', 0, 3) === 'GIF' ? 'image/gif' : b.toString('latin1', 8, 12) === 'WEBP' ? 'image/webp' : '');
+  let labPage = null, labQ = Promise.resolve();
+  const shrink = (uri) => { const step = async () => { if (!labPage || labPage.isClosed()) { labPage = await ctx.newPage(); } return labPage.evaluate(async (u) => { const i = new Image(); i.src = u; await i.decode(); const k = Math.min(1, 700 / i.naturalWidth); const c = document.createElement('canvas'); c.width = Math.max(1, Math.round(i.naturalWidth * k)); c.height = Math.max(1, Math.round(i.naturalHeight * k)); c.getContext('2d').drawImage(i, 0, 0, c.width, c.height); return c.toDataURL('image/webp', 0.72); }, uri); }; const p = labQ.then(step, step); labQ = p.catch(() => {}); return p; };
+  async function embed(urls) { // -> {address: data URI}, at most ~240 KB for one conversation
+    const out = {}; let total = 0; const until = Date.now() + 9000;
+    const got = await Promise.all(urls.slice(0, 24).map(async (u) => { try { const b = await getBytes(u); const kind = kindOf(b); if (!kind) return null; let uri = `data:${kind};base64,${b.toString('base64')}`; if (b.length > 24000) uri = await Promise.race([shrink(uri), sleep(Math.max(500, until - Date.now())).then(() => '')]); return uri ? [u, uri] : null; } catch { return null; } }));
+    for (const g of got) if (g && total + g[1].length < 240000) { out[g[0]] = g[1]; total += g[1].length; }
+    return out;
+  }
 
   // Finds the row for a thread in whichever list shows it (the toolbar in an opened conversation is not usable headless;
   // the list toolbar, which appears once a row is ticked, is).
@@ -214,20 +243,22 @@ export async function makeWebBackend(cfg, log = console.log) {
     if (confirm) await page.locator(`button:has-text("${confirm}")`).first().click({ timeout: 2000 }).catch(() => {});
   };
 
-  async function compose({ to, cc, bcc, subject, body }) {
-    const h = await page.evaluate(() => location.hash).catch(() => '');
-    const onList = (h === '#inbox' || h === HASH.inbox) && (await page.locator('tr.zA:visible').count().catch(() => 0)) > 0;
-    if (!onList) await go('#inbox');
-    await page.locator('div[gh="cb"] div[role="button"], div.T-I.T-I-KE.L3').first().click();
-    const dlg = page.locator('div[role="dialog"]').last();
+  async function compose({ to, cc, bcc, subject, body }, p = page) {
+    const ready = p.locator('div[role="dialog"]:has(input[name="subjectbox"]):visible').last();
+    const waiting = (await ready.count().catch(() => 0)) > 0;
+    const h = waiting ? '' : await p.evaluate(() => location.hash).catch(() => '');
+    const onList = waiting || (h === '#inbox' || h === HASH.inbox) && (await p.locator('tr.zA:visible').count().catch(() => 0)) > 0;
+    if (!onList) await go('#inbox', p);
+    if (!waiting) await p.locator(COMPOSE_BTN).first().click();
+    const dlg = waiting ? ready : p.locator('div[role="dialog"]').last();
     await dlg.waitFor();
     const toBox = dlg.locator('input[aria-label="To recipients"], textarea[name="to"], input[peoplekit-id]').first();
-    if (to) { await toBox.fill(to); await page.keyboard.press('Enter'); }
-    if (cc) { await dlg.locator('span[aria-label^="Add Cc"]').first().click().catch(() => {}); await dlg.locator('input[aria-label="Cc recipients" i], textarea[name="cc"]').first().fill(cc); await page.keyboard.press('Enter'); }
+    if (to) { await toBox.fill(to); await p.keyboard.press('Enter'); }
+    if (cc) { await dlg.locator('span[aria-label^="Add Cc"]').first().click().catch(() => {}); await dlg.locator('input[aria-label="Cc recipients" i], textarea[name="cc"]').first().fill(cc); await p.keyboard.press('Enter'); }
     if (bcc) {
       await dlg.locator('span[aria-label^="Add Bcc"]').first().click().catch(() => {});
       await dlg.locator('input[aria-label="Bcc recipients" i], textarea[name="bcc"]').first().fill(bcc);
-      await page.keyboard.press('Enter');
+      await p.keyboard.press('Enter');
     }
     await dlg.locator('input[name="subjectbox"]').fill(subject || '');
     await dlg.locator('div[aria-label="Message Body"], div[role="textbox"][g_editable="true"]').first().fill(body || '');
@@ -235,37 +266,39 @@ export async function makeWebBackend(cfg, log = console.log) {
   }
   // Presses Send, then WAITS for Gmail to confirm: its "Message sent" toast, or the composer closing. No confirmation = not sent:
   // the half-written message is left as a draft and the request is retried (never reported as sent).
-  async function pressSendAndConfirm(sendBtn) {
+  async function pressSendAndConfirm(sendBtn, p = page) {
     at('send');
+    const toast = p.locator('div[role="alert"]:has-text("Message sent"), span.bAq:has-text("Message sent")');
+    const old = (await toast.count()) > 0; // still showing from the message before: then only the composer closing counts
     await sendBtn.click({ timeout: 10000 });
     const t0 = Date.now();
     for (let i = 0; i < 110; i++) { // up to ~22 s
       await sleep(200);
-      if (await page.locator('div[role="alert"]:has-text("Message sent"), span.bAq:has-text("Message sent")').count()) { await sleep(150); return; }
-      const open = await page.locator('div[aria-label="Message Body"]:visible, div[role="textbox"][g_editable="true"]:visible').count();
+      if (!old && await toast.count()) { await sleep(150); return; }
+      const open = await p.locator('div[aria-label="Message Body"]:visible, div[role="textbox"][g_editable="true"]:visible').count();
       if (!open && Date.now() - t0 > 900) { await sleep(250); return; }
-      const err = await page.locator('div[role="alertdialog"], div.Kj-JD:has-text("couldn")').first().innerText().catch(() => '');
-      if (/couldn|not found|invalid|can.?t send|error/i.test(err)) { await page.keyboard.press('Escape').catch(() => {}); throw new Error('Gmail refused to send: ' + err.split('\n')[0].slice(0, 100)); }
+      const err = await p.locator('div[role="alertdialog"], div.Kj-JD:has-text("couldn")').first().innerText().catch(() => '');
+      if (/couldn|not found|invalid|can.?t send|error/i.test(err)) { await p.keyboard.press('Escape').catch(() => {}); throw new Error('Gmail refused to send: ' + err.split('\n')[0].slice(0, 100)); }
     }
-    await page.keyboard.press('Escape').catch(() => {});
+    await p.keyboard.press('Escape').catch(() => {});
     throw new Error('Timeout: Gmail did not confirm the send');
   }
-  async function attachFiles(files) {
+  async function attachFiles(files, p = page) {
     if (!files || !files.length) return;
     at('attach');
-    const input = page.locator('input[type="file"]').last();
+    const input = p.locator('input[type="file"]').last();
     await input.setInputFiles(files.map((f) => f.path), { timeout: 30000 });
     const t0 = Date.now(), total = files.reduce((n, f) => n + f.size, 0);
     const stems = files.map((f) => f.name.replace(/\.[^.]*$/, '').slice(0, 10));
     for (;;) { // the attachment chips show up as soon as the upload starts...
-      const text = await page.locator('body').innerText().catch(() => '');
+      const text = await p.locator('body').innerText().catch(() => '');
       if (stems.every((x) => text.includes(x))) break;
       if (Date.now() - t0 > 60000) throw new Error('Gmail did not accept the attachment');
       await sleep(400);
     }
     await sleep(2000 + Math.round(total / 500000) * 1000); // ...so give the upload itself time to finish (about 0.5 MB/s, a safe pace)
   }
-  async function pressSend(dlg) { await pressSendAndConfirm(dlg.locator('div[role="button"][aria-label^="Send"]').first()); }
+  async function pressSend(dlg, p) { await pressSendAndConfirm(dlg.locator('div[role="button"][aria-label^="Send"]').first(), p); }
   // ---- people search: Gmail's own recipient suggestions (includes the school directory), on a second tab so mail work is never blocked
   // three tabs share the work (each handles one query at a time), so the whole school directory can be crawled quickly
   const dirs = Array.from({ length: cfg.dirTabs || 3 }, () => ({ page: null, queue: Promise.resolve(), busy: 0 }));
@@ -285,7 +318,7 @@ export async function makeWebBackend(cfg, log = console.log) {
     let last = -1, rows = [];
     for (let i = 0; i < 14; i++) {
       await sleep(250);
-      rows = await p.evaluate(() => [...document.querySelectorAll('div.agJ[role="option"] .agH[data-hovercard-id]')].filter((e) => e.offsetParent !== null).map((e) => ({ e: e.getAttribute('data-hovercard-id'), n: e.getAttribute('data-name') || '' })));
+      rows = await p.evaluate(() => [...document.querySelectorAll('div.agJ[role="option"] .agH[data-hovercard-id]')].filter((e) => e.offsetParent !== null).map((e) => ({ e: e.getAttribute('data-hovercard-id'), n: e.getAttribute('data-name') || '', p: ((e.closest('[role="option"]') || e).querySelector('img.afH') || {}).src || '' })));
       if (i >= 3 && rows.length === last) break;
       last = rows.length;
     }
@@ -328,6 +361,34 @@ export async function makeWebBackend(cfg, log = console.log) {
     }
     return (await readRowsOn(p, Math.min(50, cfg.inboxMax))).map((r) => rowToSummary(r, 'inbox'));
   }
+  // ---- tabs kept warm for one job each, so a send or a just-arrived message never waits for the mailbox scan:
+  //   newTab: the composer is already open     replyTab / liveTab: parked on the inbox, one click away from a conversation
+  function warmTab(park, { retry }) {
+    let p = null, born = 0, used = 0, q = Promise.resolve();
+    const ensure = async () => {
+      if (p && !p.isClosed() && Date.now() - born > 40 * 60000 && Date.now() - used > 60000) { await p.close().catch(() => {}); p = null; } // Gmail tabs grow without end
+      if (!p || p.isClosed()) { p = await ctx.newPage(); p.setDefaultTimeout(20000); born = Date.now(); await park(p); }
+      return p;
+    };
+    const step = async (fn) => {
+      try { return await fn(await ensure()); }
+      catch (e) {
+        const old = p; p = null; if (old) await old.close().catch(() => {});
+        if (retry && crashed(e)) return fn(await ensure());
+        throw e;
+      } finally { used = Date.now(); }
+    };
+    const job = (fn) => { const r = q.then(() => step(fn)); q = r.catch(() => {}); return r; };
+    return { run: (fn) => { const r = job(fn); r.then(() => job(park), () => job(async () => {})).catch(() => {}); return r; }, warm: () => job(async () => {}).catch((e) => log('warm tab', String(e.message).split('\n')[0].slice(0, 80))) };
+  }
+  const parkInbox = async (p) => { if ((await p.evaluate(() => location.hash).catch(() => '')) !== HASH.inbox) { await go(HASH.inbox, p); await waitView('inbox', p); } };
+  const parkComposer = async (p) => {
+    if (!/mail\.google\.com/.test(p.url())) await go('#inbox', p);
+    if (!(await p.locator('div[role="dialog"]:has(input[name="subjectbox"]):visible').count())) { await p.locator(COMPOSE_BTN).first().click(); await p.locator('input[name="subjectbox"]:visible').last().waitFor(); }
+  };
+  const newTab = warmTab(parkComposer, { retry: false }), replyTab = warmTab(parkInbox, { retry: false }), liveTab = warmTab(parkInbox, { retry: true });
+  const discard = async (p) => { await p.locator('[aria-label^="Discard draft"]:visible').last().click({ timeout: 6000 }); await sleep(400); };
+
   let bgPage = null, bgBorn = 0, bgQ = Promise.resolve();
   const bgRun = (fn) => { const step = async () => { try { if (bgPage && Date.now() - bgBorn > 30 * 60000) { await bgPage.close().catch(() => {}); bgPage = null; } if (!bgPage || bgPage.isClosed()) { bgBorn = Date.now(); bgPage = await ctx.newPage(); bgPage.setDefaultTimeout(20000); } return await fn(bgPage); } catch (e) { if (crashed(e)) bgPage = null; throw e; } }; const p = bgQ.then(step, step); bgQ = p.catch(() => {}); return p; };
   // a row seen by a quick look (watcher / Sent) becomes the current knowledge about that conversation
@@ -335,7 +396,8 @@ export async function makeWebBackend(cfg, log = console.log) {
   const ownPart = (b) => String(b || '').split(/\n\nOn .{5,120} wrote:\n/)[0].trimEnd(); // Gmail adds its own quote when replying
 
   return {
-    name: 'web', account,
+    name: 'web', account, accountPic,
+    image: (url) => getBytes(url, 400000),
     listIds: () => bgRun(async (bg) => {
       const ids = new Map(), now = new Map();
       for (const [slug, , flag] of BOXES) {
@@ -356,19 +418,22 @@ export async function makeWebBackend(cfg, log = console.log) {
       at('listIds done');
       return ids;
     }),
-    fetchThread: (id) => run(async () => {
-      const t = await readThread(id);
+    warm: () => Promise.all([newTab.warm(), replyTab.warm(), liveTab.warm()]),
+    fetchThread: async (id, { live } = {}) => { const out = await (live ? liveTab.run : run)(async (tab) => {
+      const t = await readThread(id, live ? tab : page);
       if (!t.msgs.length) throw new Error('Thread not found');
       const base = rows.get(id) || {};
       const msgs = t.msgs.map((m, i) => ({
         id: m.id || `${id}-${i}`, from: m.email ? `${m.name} <${m.email}>` : m.name, to: (m.to || []).join(', '), cc: '', subject: t.subject, date: Date.parse((m.date || '').replace(/ | /g, ' ')) || base.date || 0,
-        msgid: '', refs: '', unread: false, labels: (t.me && m.email && m.email.toLowerCase() === t.me) ? ['SENT'] : ['INBOX'], text: (m.text || '').slice(0, 60000), html: '', atts: [...(m.atts || []), ...((m.inl || []).filter((x) => !(m.atts || []).some((a) => a.url === x.url)).map((x, i) => ({ name: x.name || ('image-' + (i + 1) + '.jpg'), mime: mimeOf(x.name), url: x.url, sizeText: '' })))].slice(0, 12).map((a) => ({ name: decName(a.name), mime: a.mime, url: a.url, size: sizeOf(a.sizeText) })), snippet: (m.text || '').replace(/\s+/g, ' ').slice(0, 100),
+        msgid: '', refs: '', unread: false, labels: (t.me && m.email && m.email.toLowerCase() === t.me) ? ['SENT'] : ['INBOX'], text: (m.text || '').slice(0, 60000), html: m.html || '', atts: [...(m.atts || []), ...((m.inl || []).filter((x) => !(m.atts || []).some((a) => a.url === x.url)).map((x, i) => ({ name: x.name || ('image-' + (i + 1) + '.jpg'), mime: mimeOf(x.name), url: x.url, sizeText: '' })))].slice(0, 12).map((a) => ({ name: decName(a.name), mime: a.mime, url: a.url, size: sizeOf(a.sizeText) })), snippet: (m.text || '').replace(/\s+/g, ' ').slice(0, 100),
       }));
       const last = msgs[msgs.length - 1];
-      if (openedUnread) { openedUnread = false; run(() => listAction(id, 'Mark as unread')).catch((e) => log('keep unread', String(e.message).split('\n')[0].slice(0, 80))); } // reading it here must not mark it read
+      if (wasUnread.delete(id)) { run(() => listAction(id, 'Mark as unread')).catch((e) => log('keep unread', String(e.message).split('\n')[0].slice(0, 80))); } // reading it here must not mark it read
       const summary = { ...base, id, h: base.h || String(last.date), subject: t.subject || base.subject || '(no subject)', n: msgs.length, date: last.date || base.date || Date.now(), snippet: base.snippet || last.snippet, from: base.from || last.from, unread: !!base.unread, flags: base.flags || ['all'], att: !!base.att };
-      return { summary, detail: { id, h: summary.h, c: summary.c || '', subject: summary.subject, msgs, flags: summary.flags, rev: 2 } };
-    }),
+      return { summary, detail: { id, h: summary.h, c: summary.c || '', subject: summary.subject, msgs, flags: summary.flags, rev: 3 }, pics: t.pics || [], imgs: [...new Set([...t.msgs].reverse().flatMap((m) => m.imgs || []))] };
+    });
+      out.images = out.imgs.length ? await embed(out.imgs).catch(() => ({})) : {}; // outside the mail queue: other work goes on meanwhile
+      return out; },
     unread: async () => unreadCount,
     summaryOf: (id) => rows.get(id),
     mark: (id, read) => run(() => (read ? listAction(id, 'Mark as read').catch(() => {}) : listAction(id, 'Mark as unread'))),
@@ -382,22 +447,25 @@ export async function makeWebBackend(cfg, log = console.log) {
       const isOn = (await star.getAttribute('aria-label').catch(() => '')) === 'Starred';
       if (isOn !== !!on) { await star.click({ timeout: 8000 }); await sleep(800); }
     }),
-    send: (op) => run(async () => {
+    // op.gate (optional) is asked right before Send is pressed: true = the user tapped Undo, throw the draft away
+    send: (op) => (op.threadId ? replyTab : newTab).run(async (p) => {
       if (op.threadId) {
-        await openThread(op.threadId); await page.waitForSelector('h2.hP', { timeout: 15000 });
+        await openThread(op.threadId, p); await p.waitForSelector('h2.hP:visible', { timeout: 15000 });
         const all = !!(op.cc && String(op.cc).trim());
-        await page.locator(all ? 'span[role="link"][aria-label*="Reply all"], div[aria-label="Reply all"], [data-tooltip="Reply all"]' : 'span[role="link"]:has-text("Reply"), div[aria-label="Reply"], [data-tooltip="Reply"]').last().click({ timeout: 10000 });
-        const box = page.locator('div[aria-label="Message Body"], div[role="textbox"][g_editable="true"]').last();
+        await p.locator(all ? 'span[role="link"][aria-label*="Reply all"], div[aria-label="Reply all"], [data-tooltip="Reply all"]' : 'span[role="link"]:has-text("Reply"), div[aria-label="Reply"], [data-tooltip="Reply"]').last().click({ timeout: 10000 });
+        const box = p.locator('div[aria-label="Message Body"], div[role="textbox"][g_editable="true"]').last();
         await box.waitFor();
         await box.click();
         await box.fill(ownPart(op.body));
-        await attachFiles(op.files);
-        await pressSendAndConfirm(page.locator('div[role="button"][aria-label^="Send"]:visible').last());
+        await attachFiles(op.files, p);
+        if (op.gate && await op.gate()) { await discard(p); return { cancelled: 1 }; }
+        await pressSendAndConfirm(p.locator('div[role="button"][aria-label^="Send"]:visible').last(), p);
         return { via: 'reply' };
       }
-      const dlg = await compose(op);
-      await attachFiles(op.files);
-      await pressSend(dlg);
+      const dlg = await compose(op, p);
+      await attachFiles(op.files, p);
+      if (op.gate && await op.gate()) { await discard(p); return { cancelled: 1 }; }
+      await pressSend(dlg, p);
       return { via: 'compose' };
     }),
     search: (q) => run(async () => {

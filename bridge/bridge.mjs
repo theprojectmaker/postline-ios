@@ -9,6 +9,7 @@ import path from 'node:path';
 import { loadConfig, STATE_FILE, here } from './config.mjs';
 import { makeCk, PART } from './ck.mjs';
 import { makeLease, joinParts } from './lease.mjs';
+import { makePictures } from './pictures.mjs';
 
 const cfg = loadConfig();
 const ONCE = process.argv.includes('--once');
@@ -18,6 +19,10 @@ if (!fs.existsSync(cfg.ck.pemPath)) { console.error('CloudKit key not found at '
 // single instance: a second copy would fight over the same Chrome profile
 import('node:net').then(({ default: net }) => net.createServer().on('error', () => { console.error('Another Postline bridge is already running.'); process.exit(3); }).listen(Number(process.env.PL_LOCK_PORT) || 8793, '127.0.0.1')).catch(() => {});
 const ck = makeCk(cfg.ck);
+const pics = makePictures({ dir: here, ck, log });
+const DREV = 3; // format of the saved conversations (3 = formatted text + pictures)
+const verKey = (x) => DREV + '|' + ((x && (x.c || x.h)) || '1');
+const wrote = (id, s) => { S.written[id] = verKey(s); delete S.fails[id]; if (S.sums[id]) S.sums[id].dr = DREV; };
 let mail, account = '';
 const SIM = !!process.env.PL_SIMULATE_SIGNOUT; // test switch: behaves as if Gmail had signed us out
 async function needSignIn() {
@@ -66,13 +71,16 @@ async function pool(items, n, fn) {
   return out;
 }
 
-async function detailRecord(id) {
-  for (const o of [{}, { maxText: 15000, maxHtml: 0 }, { maxText: 4000, maxHtml: 0 }, { maxText: 500, maxHtml: 0 }]) {
-    const { summary, detail } = await mail.fetchThread(id, o);
-    if (o.maxText === undefined) detail.msgs.forEach((m) => harvest([m.from, m.to, m.cc].filter(Boolean).join(', ')));
-    const json = ck.pack(detail);
-    if (json.length < 900000 || o.maxText === 500) return { summary, item: { name: `pl-t-${id}`, json, ver: Date.now() } };
-  }
+async function detailRecord(id, live = false) {
+  const { summary, detail, pics: seen, images } = await mail.fetchThread(id, { live });
+  detail.msgs.forEach((m) => harvest([m.from, m.to, m.cc].filter(Boolean).join(', ')));
+  pics.note(seen);
+  const ver = Date.now();
+  if (images && Object.keys(images).length) { detail.img = ver; await ck.save([{ name: `pl-i-${id}`, json: ck.pack(images), ver }]); }
+  let json = ck.pack(detail);
+  for (const m of detail.msgs) { if (json.length < 600000) break; if (m.html) { m.html = ''; json = ck.pack(detail); } } // too big for one record: the oldest messages lose their formatting first
+  for (const max of [15000, 4000, 500]) { if (json.length < 900000) break; detail.msgs.forEach((m) => { m.text = (m.text || '').slice(0, max); }); json = ck.pack(detail); }
+  return { summary, item: { name: `pl-t-${id}`, json, ver } };
 }
 
 const START = Date.now();
@@ -80,7 +88,7 @@ let lastTickDone = Date.now();
 let publishing = false, pendingForce = false, lastPublish = 0, info = { unread: 0 };
 function stateItem(extra = {}) {
   const handled = Object.fromEntries(Object.entries(S.done).sort((a, b) => b[1].ts - a[1].ts).slice(0, 100).map(([k, v]) => [k, { ok: v.ok, err: v.err, ts: v.ts, ...(v.res || {}) }]));
-  const body = { ts: Date.now(), online: true, src: cfg.role, where: cfg.where, host: os.hostname(), since: START, push: Object.keys(S.push).length, account, ver: S.ver, parts: S.parts, cver: S.cver, cparts: S.cparts, ccount: Object.keys(S.contacts).length, crawlLeft: S.crawl.q.length, unread: info.unread, handled, ...extra };
+  const body = { ts: Date.now(), online: true, src: cfg.role, where: cfg.where, host: os.hostname(), since: START, push: Object.keys(S.push).length, account, ver: S.ver, parts: S.parts, cver: S.cver, cparts: S.cparts, av: pics.versions(), ccount: Object.keys(S.contacts).length, crawlLeft: S.crawl.q.length, unread: info.unread, handled, ...extra };
   return { name: 'pl-state', json: ck.pack(body), ver: Date.now() };
 }
 async function publishState(extra = {}) {
@@ -104,9 +112,9 @@ async function sync(wanted = []) {
   for (const id of removed) { delete S.sums[id]; delete S.threads[id]; delete S.written[id]; }
   if (touched) await publishListNow();
   // then the conversation texts, so the app has them before they are opened: asked-for first, then a few out-of-date ones per round
-  const verOf = (id) => (S.sums[id] && S.sums[id].c) || (S.sums[id] && S.sums[id].h) || '1';
+  const verOf = (id) => verKey(S.sums[id]);
   const stale = [...ids.keys()].slice(0, Math.max(cfg.prewarm, 20)).filter((id) => !wanted.includes(id) && S.sums[id] && S.written[id] !== verOf(id) && !(S.fails[id] && S.fails[id].v === verOf(id) && S.fails[id].n >= 3));
-  const changed = [...wanted, ...stale.slice(0, 3)].map((id) => [id]);
+  const changed = [...wanted, ...stale.slice(0, 4)].map((id) => [id]);
   await pool(changed, 1, async ([id]) => {
     fetchedNow++;
     let r;
@@ -119,7 +127,8 @@ async function sync(wanted = []) {
     }
     const { summary, item } = r;
     harvest(summary.from);
-    writes.push(item); S.written[id] = summary.c || summary.h; delete S.fails[id];
+    if (S.sums[id] && S.sums[id].dr !== DREV) touched = true;
+    writes.push(item); wrote(id, summary);
     if (S.sums[id] && S.sums[id].n !== summary.n) { S.sums[id].n = summary.n; touched = true; }
   });
   if (writes.length) await ck.save(writes);
@@ -136,7 +145,7 @@ const expoPost = (url, body) => fetch(url, { method: 'POST', headers: { 'content
 async function sendPush(msgs) {
   const tokens = Object.keys(S.push);
   if (!msgs.length || !tokens.length) return;
-  const res = await expoPost('https://exp.host/--/api/v2/push/send', msgs.flatMap((m) => tokens.map((to) => ({ to, sound: 'default', priority: 'high', ...m }))));
+  const res = await expoPost('https://exp.host/--/api/v2/push/send', msgs.flatMap((m) => tokens.map((to) => ({ to, sound: 'default', priority: 'high', _contentAvailable: true, ...m }))));
   const j = await res.json().catch(() => ({}));
   (j.data || []).forEach((t, i) => { if (t && t.status === 'error' && /DeviceNotRegistered/.test((t.details || {}).error || '')) delete S.push[tokens[i % tokens.length]]; });
   log(`push: sent ${msgs.length} to ${tokens.length} device(s) -> ${res.status}`);
@@ -151,7 +160,7 @@ async function notifyNew() {
     const key = t.id + ':' + t.date; if (S.notified[key]) continue;
     S.notified[key] = Date.now();
     if (account && String(t.from || '').toLowerCase().includes(account)) continue; // my own message
-    out.push({ title: nameOf(t.from), body: (t.subject || '(no subject)') + (t.snippet ? ' — ' + t.snippet.slice(0, 90) : ''), data: { kind: 'mail', id: t.id } });
+    out.push({ title: nameOf(t.from), subtitle: t.subject || '(no subject)', body: (t.snippet || t.subject || '(no subject)').slice(0, 140), badge: info.unread || 1, categoryId: 'mail', data: { kind: 'mail', id: t.id } });
   }
   const keys = Object.keys(S.notified); if (keys.length > 400) keys.sort((a, b) => S.notified[a] - S.notified[b]).slice(0, keys.length - 300).forEach((k) => delete S.notified[k]);
   if (out.length) await sendPush(out.slice(0, 6)).catch((e) => log('push failed', e.message));
@@ -222,6 +231,7 @@ async function execute(op) {
     case 'suggest': {
       if (!mail.suggest) throw new Error('This backend has no directory search');
       const rows = await mail.suggest(String(op.q || '').slice(0, 40));
+      pics.note(rows);
       rows.forEach((r) => { const c = S.contacts[r.e.toLowerCase()] || (S.contacts[r.e.toLowerCase()] = { n: '', c: 0 }); if (r.n) c.n = r.n; c.c++; S.cdirty = 1; });
       await ck.save([{ name: `pl-g-${op.id}`, json: ck.pack(rows.map((r) => ({ e: r.e.toLowerCase(), n: r.n }))), ver: Date.now() }]);
       return { res: { n: rows.length } };
@@ -248,10 +258,11 @@ async function execute(op) {
     case 'trash': await mail.trash(op.th); return { mail: true };
     case 'star': await mail.star(op.th, !!op.on); return { mail: true };
     case 'open': { // fetch just this conversation now (the full mailbox read comes later), so it opens in a couple of seconds
-      try { const r = await detailRecord(op.th); await ck.save([r.item]); S.written[op.th] = r.summary.c || r.summary.h; harvest(r.summary.from); return { res: { opened: 1 } }; }
+      try { const r = await detailRecord(op.th, true); await ck.save([r.item]); wrote(op.th, r.summary); harvest(r.summary.from); return { res: { opened: 1 } }; }
       catch (e) { if (/browser has been closed|context or browser|Target page, context/i.test(e.message)) throw e; return { want: [op.th] }; } // fall back to the full sync
     }
     case 'refresh': return { mail: true };
+    case 'cancel': return { res: { late: S.done[op.ref] && S.done[op.ref].ok ? 1 : 0 } }; // the cancelling itself happens in processOps, before anything runs
     case 'search': {
       const sums = (await mail.search(String(op.q || ''))).sort((a, b) => b.date - a.date);
       await ck.save([{ name: `pl-s-${op.id}`, json: ck.pack(sums), ver: Date.now() }]);
@@ -262,33 +273,70 @@ async function execute(op) {
 }
 
 /** CloudKit -> Gmail. Each request id runs once, even across restarts. */
+const UNDO_MS = 3500;         // how long "Undo" works; the message is typed into Gmail meanwhile, so it costs almost no time
+const running = new Set();    // sends being worked on right now
+let sendQ = Promise.resolve();
+const inboxOps = async () => { const [rec] = await ck.lookup(['pl-inbox']); return ((ck.jsonOf(rec) || {}).ops || []).filter((o) => o && o.id); };
+const undone = { ok: false, err: 'Undone', res: { cancelled: 1 } };
+
+async function runSend(op, seen) {
+  S.inflight[op.id] = Date.now(); save();
+  const gate = !op.undo ? null : async () => { // true = Undo was tapped
+    for (;;) {
+      const last = Date.now() - seen >= UNDO_MS;
+      const ops = await inboxOps().catch(() => null);
+      if (ops && ops.some((o) => o.t === 'cancel' && o.ref === op.id)) return true;
+      if (last) return false;
+      await sleep(Math.min(400, Math.max(50, UNDO_MS - (Date.now() - seen))));
+    }
+  };
+  let out;
+  for (let n = 1; ; n++) {
+    try { const r = await execute({ ...op, gate }); out = r.res && r.res.cancelled ? { ...undone } : { ok: true, res: r.res }; log(out.ok ? 'op ok' : 'op cancelled', 'send', op.id, 'in ' + (Date.now() - seen) + ' ms'); break; }
+    catch (e) {
+      const m = String(e.message).split('\n')[0];
+      if (/browser has been closed|context or browser|Target page, context|Timeout|Navigation|net::|crash/i.test(e.message) && !/did not confirm/.test(m) && n < 4) { log('op will retry send', op.id, '(' + n + ')', m.slice(0, 80)); await sleep(1500); continue; }
+      // after Send was pressed without an answer, trying again could send it twice: say so instead
+      out = { ok: false, err: /did not confirm/.test(m) ? 'Gmail did not confirm this message. Check Sent before sending it again.' : m.slice(0, 160) }; log('op FAILED send', op.id, m); break;
+    }
+  }
+  delete S.inflight[op.id]; running.delete(op.id); S.done[op.id] = { ...out, ts: Date.now() }; save();
+  await publishState().catch(() => {});
+  if (out.ok) { syncNeeded = true; refreshSent(); }
+}
+
+/** CloudKit -> Gmail. Each request id runs once, even across restarts. */
 async function processOps() {
-  const [rec] = await ck.lookup(['pl-inbox']);
-  const ops = ((ck.jsonOf(rec) || {}).ops || []).filter((o) => o && o.id && !S.done[o.id]).sort((a, b) => (a.ts || 0) - (b.ts || 0));
-  if (!ops.length) return { mail: false, want: [], sent: false };
-  let mail = false, sent = false; const want = [];
+  const ops = (await inboxOps()).filter((o) => !S.done[o.id] && !running.has(o.id)).sort((a, b) => (a.ts || 0) - (b.ts || 0));
+  if (!ops.length) return { mail: false, want: [] };
+  let mail = false; const want = [];
   S.inflight ||= {};
-  for (const op of ops) {
-    let rec2;
-    if (op.t === 'send' && S.inflight[op.id]) { // this send had started when the bridge was stopped: it may or may not have gone out, so do not risk a duplicate
+  const stopped = new Set(ops.filter((o) => o.t === 'cancel').map((o) => o.ref));
+  for (const op of ops.filter((o) => o.t === 'send')) { // sends first, beside everything else
+    if (S.inflight[op.id]) { // it had started when the bridge was stopped: it may or may not have gone out, so do not risk a duplicate
       delete S.inflight[op.id]; S.done[op.id] = { ok: false, err: 'The server restarted while this was sending. Check your Sent folder before sending it again.', ts: Date.now() }; save();
       log('op INTERRUPTED (not repeated)', op.t, op.id); await publishState().catch(() => {}); continue;
     }
-    if (op.t === 'send') { S.inflight[op.id] = Date.now(); save(); }
-    try { const r = await execute(op); rec2 = { ok: true, ts: Date.now(), res: r.res }; if (r.mail) mail = true; if (op.t === 'send') sent = true; if (r.want) want.push(...r.want); log('op ok', op.t, op.id); }
+    if (stopped.has(op.id)) { S.done[op.id] = { ...undone, ts: Date.now() }; save(); log('op cancelled', op.t, op.id); await publishState().catch(() => {}); continue; }
+    running.add(op.id); const seen = Date.now();
+    sendQ = sendQ.then(() => runSend(op, seen)).catch((e) => { running.delete(op.id); log('send', String(e.message).slice(0, 100)); });
+  }
+  for (const op of ops.filter((o) => o.t !== 'send')) {
+    let rec2;
+    try { const r = await execute(op); rec2 = { ok: true, ts: Date.now(), res: r.res }; if (r.mail) mail = true; if (r.want) want.push(...r.want); log('op ok', op.t, op.id); }
     catch (e) {
       const transient = /browser has been closed|context or browser|Target page, context|Timeout|Navigation|net::|crash/i.test(e.message);
       S.tries = S.tries || {}; S.tries[op.id] = (S.tries[op.id] || 0) + 1;
-      if (transient && S.tries[op.id] < 4) { delete S.inflight[op.id]; log('op will retry', op.t, op.id, '(' + S.tries[op.id] + ')', String(e.message).split('\n')[0].slice(0, 80)); save(); await sleep(3000); continue; }
+      if (transient && S.tries[op.id] < 4) { log('op will retry', op.t, op.id, '(' + S.tries[op.id] + ')', String(e.message).split('\n')[0].slice(0, 80)); save(); await sleep(1500); continue; }
       rec2 = { ok: false, err: String(e.message).split('\n')[0].slice(0, 160), ts: Date.now() }; log('op FAILED', op.t, op.id, String(e.message).split('\n')[0]);
     }
-    delete S.inflight[op.id]; S.done[op.id] = rec2; save();
+    S.done[op.id] = rec2; save();
     await publishState().catch(() => {}); // the app's spinner ends as soon as THIS request is done
   }
   const cutoff = Date.now() - 3 * 86400000;
   for (const k of Object.keys(S.done)) if (S.done[k].ts < cutoff) delete S.done[k];
   save();
-  return { mail, want, sent };
+  return { mail, want };
 }
 
 // Writes the contact list when it changed (parts like the mailbox list). Sorted so frequent contacts come first.
@@ -355,9 +403,9 @@ async function prefetch(ids) {
   while (toFetch.length) {
     const id = toFetch.shift();
     try {
-      const t0 = Date.now(); const r = await detailRecord(id);
+      const t0 = Date.now(); const r = await detailRecord(id, true);
       await ck.save([r.item]);
-      S.written[id] = r.summary.c || r.summary.h; harvest(r.summary.from);
+      wrote(id, r.summary); harvest(r.summary.from);
       log(`live: conversation ${id.slice(-6)} ready in ${Date.now() - t0} ms`);
     } catch (e) { log('prefetch', String(e.message).split('\n')[0].slice(0, 90)); }
   }
@@ -390,6 +438,25 @@ async function watchLoop() {
       if (/browser has been closed|context or browser|Target page, context/i.test(e.message)) { log('Chrome is gone - exiting'); process.exit(4); }
       log('watch', String(e.message).split('\n')[0].slice(0, 100)); await sleep(8000);
     }
+  }
+}
+
+// ---- profile pictures: download what Gmail pages showed; people without one yet are looked up through the recipient suggestions, slowly
+async function picturesLoop() {
+  if (!mail.image) return;
+  if (account && mail.accountPic) pics.note([{ e: account, p: mail.accountPic }]);
+  const emailOf = (s) => ((String(s || '').match(/[^<>\s]+@[^<>\s]+/) || [''])[0]).toLowerCase();
+  for (;;) {
+    await sleep(4000);
+    if (fs.existsSync(path.join(here, 'PAUSE'))) continue;
+    try {
+      if (await pics.work(mail)) await publishState();
+      if (publishing || !mail.suggest) continue;
+      const em = [...Object.values(S.sums).map((t) => emailOf(t.from)), ...Object.entries(S.contacts).filter(([, v]) => v.c >= 3).sort((a, b) => b[1].c - a[1].c).slice(0, 250).map(([e]) => e)].find((e) => pics.missing(e) && !/no.?reply/.test(e));
+      if (!em) continue;
+      const hit = (await mail.suggest(em)).find((r) => r.e.toLowerCase() === em && r.p);
+      if (hit) pics.note([hit]); else pics.none(em);
+    } catch (e) { log('pictures loop', String(e.message).split('\n')[0].slice(0, 90)); await sleep(20000); }
   }
 }
 
@@ -428,7 +495,6 @@ async function opsLoop() {
       const r = await processOps();
       if (r.mail) syncNeeded = true;
       if (r.want && r.want.length) wantQueue.push(...r.want);
-      if (r.sent) refreshSent();
     } catch (e) {
       log('ops loop', String(e.message).split('\n')[0].slice(0, 100));
       if (/browser has been closed|context or browser|Target page, context/i.test(e.message)) process.exit(4);
@@ -488,6 +554,8 @@ if (!ONCE) setInterval(() => { publishState().catch((e) => log('heartbeat', e.me
 log(`Postline bridge (${mail.name}) starting for ${account} -> ${cfg.ck.container} (${cfg.ck.environment})`);
 await tick(true);
 if (!ONCE && cfg.crawl) crawlLoop(); // the directory crawl is heavy: off unless config.json says "crawl": true
+if (!ONCE && mail.warm) mail.warm();
 if (!ONCE) watchLoop();
+if (!ONCE) picturesLoop();
 if (!ONCE) opsLoop();
 if (!ONCE) { for (;;) { await sleep(5000); await tick(pendingForce); pendingForce = false; } }
