@@ -52,9 +52,9 @@ function harvest(text) {
   let n = 0; if (!text) return n;
   for (const m of String(text).matchAll(addrRe)) {
     const email = (m[2] || m[3] || '').toLowerCase().replace(/[.,;]+$/, ''); if (!email || /noreply|no-reply|donotreply|mailer-daemon/.test(email)) continue;
-    const name = (m[1] || '').trim(); const c = S.contacts[email] || (S.contacts[email] = { n: '', c: 0 });
-    if (name && name.toLowerCase() !== email && (!c.n || name.length > c.n.length || /^[a-z]/.test(c.n))) c.n = name;
-    c.c++; n++; S.cdirty = 1;
+    const name = (m[1] || '').trim(); let c = S.contacts[email]; if (!c) { c = S.contacts[email] = { n: '', c: 0 }; S.cdirty = 1; }
+    if (name && name.toLowerCase() !== email && name !== c.n && (!c.n || name.length > c.n.length)) { c.n = name; S.cdirty = 1; } // only a new person or name is worth sending the whole directory again
+    c.c++; n++;
   }
   return n;
 }
@@ -232,7 +232,7 @@ async function execute(op) {
       if (!mail.suggest) throw new Error('This backend has no directory search');
       const rows = await mail.suggest(String(op.q || '').slice(0, 40));
       pics.note(rows);
-      rows.forEach((r) => { const c = S.contacts[r.e.toLowerCase()] || (S.contacts[r.e.toLowerCase()] = { n: '', c: 0 }); if (r.n) c.n = r.n; c.c++; S.cdirty = 1; });
+      rows.forEach((r) => { const c = S.contacts[r.e.toLowerCase()] || (S.cdirty = 1, S.contacts[r.e.toLowerCase()] = { n: '', c: 0 }); if (r.n && !c.n) { c.n = r.n; S.cdirty = 1; } c.c++; });
       await ck.save([{ name: `pl-g-${op.id}`, json: ck.pack(rows.map((r) => ({ e: r.e.toLowerCase(), n: r.n }))), ver: Date.now() }]);
       return { res: { n: rows.length } };
     }
@@ -407,6 +407,8 @@ async function prefetch(ids) {
       await ck.save([r.item]);
       wrote(id, r.summary); harvest(r.summary.from);
       log(`live: conversation ${id.slice(-6)} ready in ${Date.now() - t0} ms`);
+      const line = S.sums[id]; // a silent push: iOS starts the app in the background (even when it was closed) and the message is saved on the phone
+      if (line && line.unread && (line.flags || []).includes('inbox') && Date.now() - line.date < 600000) sendPush([{ sound: undefined, priority: 'normal', data: { kind: 'sync', id } }]).catch(() => {});
     } catch (e) { log('prefetch', String(e.message).split('\n')[0].slice(0, 90)); }
   }
   save();

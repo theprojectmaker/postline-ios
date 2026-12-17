@@ -1,14 +1,15 @@
 // Postline — your Gmail, through the locked network, laid out like the Gmail app.
 // iPad: list on the left, conversation on the right. iPhone: list, then the conversation. The menu (☰) opens the drawer.
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BackHandler, PanResponder, StatusBar, View, Text, useWindowDimensions } from 'react-native';
+import { BackHandler, PanResponder, Platform, StatusBar, View, Text, useWindowDimensions } from 'react-native';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import * as Updates from 'expo-updates';
 import * as Notifications from 'expo-notifications';
 import { AppState } from 'react-native';
 import { MailProvider, useMail } from './src/store';
-import { AccountSheet, Banner, Compose, Conversation, Drawer, SendBanner, SettingsSheet, ThreadList, UndoBar } from './src/views';
+import { AccountSheet, Banner, Conversation, Drawer, Files, People, Pops, SettingsSheet, TabBar, ThreadList } from './src/views';
+import { Compose } from './src/compose';
 import { T, WIDE, LISTW, hair } from './src/theme';
 
 // Swipe in from the left edge: opens the menu (back to the list when a conversation is open on a phone).
@@ -30,11 +31,34 @@ function Shell() {
   const [drawer, setDrawer] = useState(false);
   const [account, setAccount] = useState(false);
   const [settings, setSettings] = useState(false);
-  const { act } = useMail();
-  const compose = useCallback((d) => setDraft(d || {}), []);
-  // tapping a new-mail notification opens that conversation
+  const [replyNow, setReplyNow] = useState('');
+  const [notice, setNotice] = useState(null);
+  const { act, drafts } = useMail();
+  const compose = useCallback((d) => setDraft({ ...(d || {}), k: Date.now() }), []);
+  const say = (n) => setNotice({ ...n, k: Date.now() });
+  useEffect(() => { if (!notice) return undefined; const t = setTimeout(() => setNotice(null), 4000); return () => clearTimeout(t); }, [notice]);
+  const draftsRef = useRef(drafts); draftsRef.current = drafts;
+  const closeCompose = (how, id) => {
+    setDraft(null);
+    if (how === 'saved') say({ icon: 'drafts', text: 'Draft saved', btn: 'Open', onBtn: () => { setNotice(null); const d = draftsRef.current.find((x) => x.id === id); if (d) compose({ ...d, draftId: d.id }); } });
+    if (how === 'discarded') say({ icon: 'delete-outline', text: 'Draft discarded' });
+  };
+  // a mail notification: a tap opens the conversation; holding it offers Reply, Archive and Mark as read
+  const actRef = useRef(act); actRef.current = act;
   useEffect(() => {
-    const open = (r) => { const d = r && r.notification && r.notification.request.content.data; if (d && d.kind === 'mail' && d.id) { setBox('inbox'); setOpenId(d.id); } };
+    if (Platform.OS === 'web') return undefined;
+    Notifications.setNotificationCategoryAsync('mail', [
+      { identifier: 'reply', buttonTitle: 'Reply', options: { opensAppToForeground: true } },
+      { identifier: 'archive', buttonTitle: 'Archive', options: { opensAppToForeground: false } },
+      { identifier: 'read', buttonTitle: 'Mark as read', options: { opensAppToForeground: false } },
+    ]).catch(() => {});
+    const open = (r) => {
+      const d = r && r.notification && r.notification.request.content.data; if (!d || d.kind !== 'mail' || !d.id) return;
+      Notifications.clearLastNotificationResponseAsync().catch(() => {});
+      if (r.actionIdentifier === 'archive') { actRef.current.archiveNow(d.id); return; }
+      if (r.actionIdentifier === 'read') { actRef.current.markRead(d.id, true); return; }
+      setBox('inbox'); setOpenId(d.id); if (r.actionIdentifier === 'reply') setReplyNow(d.id);
+    };
     Notifications.getLastNotificationResponseAsync().then(open).catch(() => {});
     const sub = Notifications.addNotificationResponseReceivedListener(open);
     return () => sub.remove();
@@ -46,8 +70,14 @@ function Shell() {
     return () => h.remove();
   }, [openId, drawer]);
 
-  const list = <ThreadList box={box} openId={openId} onOpen={setOpenId} onMenu={() => { act.diag('menu button pressed'); setDrawer(true); }} onAvatar={() => setAccount(true)} onCompose={compose} wide={wide} />;
-  const conv = openId ? <Conversation key={openId} id={openId} wide={wide} onBack={() => setOpenId(null)} onGone={() => setOpenId(null)} onCompose={compose} />
+  const nav = { onMenu: () => setDrawer(true), onAvatar: () => setAccount(true), onCompose: compose };
+  const list = (
+    <View style={{ flex: 1 }}>
+      {box === 'files' ? <Files {...nav} /> : box === 'people' ? <People {...nav} /> : <ThreadList box={box} openId={openId} onOpen={setOpenId} wide={wide} {...nav} />}
+      <TabBar box={box} setBox={pickBox} />
+    </View>
+  );
+  const conv = openId ? <Conversation key={openId} id={openId} wide={wide} onBack={() => setOpenId(null)} onGone={() => setOpenId(null)} onCompose={compose} replyNow={replyNow === openId} onReplied={() => setReplyNow('')} />
     : <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: T.bg }}><MaterialCommunityIcons name="gmail" size={56} color="#DADCE0" /><Text style={{ color: T.faint, fontSize: 16, marginTop: 10 }}>No conversation selected</Text></View>;
 
   return (
@@ -64,9 +94,8 @@ function Shell() {
       <Drawer open={drawer} onClose={() => setDrawer(false)} box={box} setBox={pickBox} onSettings={() => setSettings(true)} />
       <SettingsSheet open={settings} onClose={() => setSettings(false)} />
       <AccountSheet open={account} onClose={() => setAccount(false)} />
-      <UndoBar />
-      <SendBanner />
-      {draft && <Compose key={JSON.stringify(draft).length + (draft.threadId || '')} draft={draft} onClose={() => setDraft(null)} />}
+      <Pops notice={notice} raised onReopen={compose} onView={() => pickBox('sent')} />
+      {draft && <Compose key={draft.k} draft={draft} onClose={closeCompose} />}
     </View>
   );
 }

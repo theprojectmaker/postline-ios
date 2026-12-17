@@ -35,6 +35,27 @@ export function seal(k, obj, nonce) {
   return bytesToBase64(out);
 }
 
+/** The same as unseal for big records, in short steps, so the screen stays smooth meanwhile. */
+export async function unsealSoft(k, b64) {
+  const b = base64ToBytes(b64);
+  if (!k || b[0] !== 1 || b.length < 49) throw new Error('Unreadable mailbox data');
+  const { enc, mac } = keys(k), nonce = b.subarray(1, 17), ct = b.subarray(49);
+  const rest = async () => { await new Promise((r) => setTimeout(r, 0)); };
+  const h = hmac.create(sha256, mac).update(nonce);
+  for (let i = 0; i < ct.length; i += 16384) { h.update(ct.subarray(i, i + 16384)); await rest(); }
+  if (!same(h.digest(), b.subarray(17, 49))) throw Object.assign(new Error('Mailbox data failed its integrity check'), { code: 'BAD_TAG' });
+  const out = new Uint8Array(ct.length), blk = new Uint8Array(20); blk.set(nonce);
+  let t = Date.now();
+  for (let i = 0, c = 0; i < ct.length; i += 32, c++) {
+    blk[16] = (c >>> 24) & 255; blk[17] = (c >>> 16) & 255; blk[18] = (c >>> 8) & 255; blk[19] = c & 255;
+    const ks = hmac(sha256, enc, blk);
+    for (let j = 0; j < 32 && i + j < ct.length; j++) out[i + j] = ct[i + j] ^ ks[j];
+    if ((c & 15) === 15 && Date.now() - t > 8) { await rest(); t = Date.now(); }
+  }
+  await rest();
+  return JSON.parse(strFromU8(gunzipSync(out)));
+}
+
 export function unseal(k, b64) {
   if (!k || k.length !== 64) throw Object.assign(new Error('This build has no encryption key'), { code: 'NO_KEY' });
   const b = base64ToBytes(b64);

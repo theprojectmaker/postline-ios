@@ -1,41 +1,35 @@
-// Mail screens, styled like the Gmail app: search pill + drawer, thread list with letter avatars, conversation, compose.
+// Mail screens, laid out like the Gmail app: search pill + drawer, thread list with profile pictures, conversation, Files and People.
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, Animated, Easing, FlatList, KeyboardAvoidingView, Modal, PanResponder, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View, useWindowDimensions, Linking } from 'react-native';
-import { MaterialIcons, MaterialCommunityIcons } from '@expo/vector-icons';
+import { ActivityIndicator, Alert, Animated, Easing, FlatList, Linking, Modal, PanResponder, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, Switch, Text, TextInput, View, useWindowDimensions } from 'react-native';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
+import { LinearGradient } from 'expo-linear-gradient';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
-import * as DocumentPicker from 'expo-document-picker';
-import * as ImagePicker from 'expo-image-picker';
-import * as Sharing from 'expo-sharing';
-import * as FS from 'expo-file-system/legacy';
-import { T, hair, avatarColor, UI_REV } from './theme';
-import { fullDate, fwdPrefix, initial, lastToken, listDate, looksEmail, matchContacts, parseAddr, splitQuote, quoteFor, replaceLastToken, rePrefix, senderName, validEmails } from './util';
+import { T, hair, UI_REV } from './theme';
+import { fullDate, fwdPrefix, listDate, parseAddr, splitQuote, quoteFor, rePrefix, senderName, validEmails } from './util';
 import { useMail } from './store';
+import { Avatar, FileRow, Icon, IconBtn, Pop, fileLook, press } from './ui';
+import { Glass } from './glass';
+import { HtmlBody } from './html';
+import { hasQuote } from './htmldoc';
 
+const has = (f) => (t) => (t.flags || []).includes(f);
 export const BOXES = [
-  { key: 'inbox', name: 'Inbox', icon: 'inbox', test: (t) => (t.flags || []).includes('inbox') },
-  { key: 'star', name: 'Starred', icon: 'star-border', test: (t) => (t.flags || []).includes('star') },
-  { key: 'sent', name: 'Sent', icon: 'send', test: (t) => (t.flags || []).includes('sent') },
+  { key: 'inbox', name: 'Inbox', icon: 'inbox', test: has('inbox') },
+  { key: 'unread', name: 'Unread', icon: 'mark-email-unread', test: (t) => t.unread && has('inbox')(t) },
+  { key: 'star', name: 'Starred', icon: 'star-border', test: has('star') },
+  { key: 'sent', name: 'Sent', icon: 'send', test: has('sent') },
+  { key: 'drafts', name: 'Drafts', icon: 'insert-drive-file', test: () => false },
   { key: 'all', name: 'All mail', icon: 'mail-outline', test: () => true },
+  { key: 'files', name: 'Files', icon: 'attach-file' },
+  { key: 'people', name: 'People', icon: 'people-outline' },
 ];
+export const TABS = [['inbox', 'Mail', 'mail'], ['star', 'Starred', 'star'], ['sent', 'Sent', 'send'], ['files', 'Files', 'folder'], ['people', 'People', 'people']];
+export const BAR = 62; // height of the glass tab bar
+const barBottom = (ins) => Math.max(ins.bottom - 8, 10);
+export const aboveBar = (ins) => barBottom(ins) + BAR + 12;
 const topPad = (ins) => (ins.top > 30 ? ins.top - 12 : ins.top) + 6; // status bar is hidden: use the space, but stay clear of the camera island
-const press = (fn) => () => { Haptics.selectionAsync().catch(() => {}); fn(); };
-const Icon = ({ name, size = 24, color = T.sub, style }) => <MaterialIcons name={name} size={size} color={color} style={style} />;
-
-function IconBtn({ name, onPress, color = T.sub, disabled, size = 24, label }) {
-  return (
-    <Pressable onPress={press(onPress)} disabled={disabled} hitSlop={4} accessibilityLabel={label} style={({ pressed }) => [{ padding: 10, borderRadius: 24, backgroundColor: pressed ? '#0000000F' : 'transparent', opacity: disabled ? 0.35 : 1 }]}>
-      <Icon name={name} size={size} color={color} />
-    </Pressable>
-  );
-}
 const connText = (cfg, online, status) => (!cfg ? 'No iCloud key in this build' : online ? 'Connected through iCloud' : status ? 'The Postline server is offline' : 'Waiting for the bridge');
-const Avatar = ({ who, size = 40 }) => (
-  <View style={{ width: size, height: size, borderRadius: size / 2, backgroundColor: avatarColor(parseAddr(who).email), alignItems: 'center', justifyContent: 'center' }}>
-    <Text style={{ color: '#fff', fontSize: size * 0.45, fontWeight: '500' }}>{initial(who)}</Text>
-  </View>
-);
-
 // ---------- status banner (connection problems, failed sends)
 export function Banner() {
   const { net, online, failed, status, dismissFailed, retryFailed, cfg } = useMail();
@@ -67,7 +61,7 @@ export function Banner() {
 // ---------- drawer (the hamburger menu): Gmail logo + mailboxes
 export function Drawer({ open, onClose, box, setBox, onSettings }) {
   // A native overlay window (Modal): it is always on top of everything and needs no animation machinery, so it cannot end up hidden.
-  const { list, status, online, cfg, act } = useMail();
+  const { list, status, online, cfg, act, drafts } = useMail();
   const ins = useSafeAreaInsets();
   const { width } = useWindowDimensions();
   const W = Math.min(320, Math.round(width * 0.85));
@@ -83,9 +77,9 @@ export function Drawer({ open, onClose, box, setBox, onSettings }) {
               <Text style={st.drawerLogo}>Gmail</Text>
             </View>
             {BOXES.map((b) => {
-              const sel = box === b.key, n = b.key === 'inbox' ? unread : 0;
+              const sel = box === b.key, n = b.key === 'inbox' ? unread : b.key === 'drafts' ? drafts.length : 0;
               return (
-                <Pressable key={b.key} onPress={press(() => { setBox(b.key); onClose(); })} style={({ pressed }) => [st.drawerRow, sel && { backgroundColor: T.tintSoft }, pressed && !sel && { backgroundColor: '#0000000F' }]}>
+                <Pressable key={b.key} onPress={press(() => { setBox(b.key); onClose(); })} accessibilityRole="button" style={({ pressed }) => [st.drawerRow, sel && { backgroundColor: T.tintSoft }, pressed && !sel && { backgroundColor: '#0000000F' }]}>
                   <Icon name={b.icon} size={24} color={sel ? T.chipInk : T.sub} style={{ width: 40 }} />
                   <Text style={[st.drawerLabel, sel && { fontWeight: '700', color: T.chipInk }]}>{b.name}</Text>
                   {n > 0 && <Text style={[st.drawerCount, sel && { fontWeight: '700', color: T.chipInk }]}>{n}</Text>}
@@ -151,7 +145,7 @@ function SRow({ icon, title, sub, color = T.sub, right, onPress }) {
   );
 }
 export function SettingsSheet({ open, onClose }) {
-  const { status, online, cfg, refresh, act } = useMail();
+  const { status, online, cfg, refresh, act, prefs, setPref } = useMail();
   const ins = useSafeAreaInsets();
   const [, tick] = useState(0);
   useEffect(() => { if (!open) return undefined; const t = setInterval(() => tick((n) => n + 1), 1000); return () => clearInterval(t); }, [open]);
@@ -172,6 +166,9 @@ export function SettingsSheet({ open, onClose }) {
           {!!(status && status.host) && <SRow icon="dns" title="Machine" sub={status.host + (status.src ? '  ·  ' + (status.src === 'pc' ? 'main copy' : 'backup copy') : '')} />}
           {!!(status && status.since) && <SRow icon="schedule" title="Running for" sub={fmtDur(Date.now() - status.since)} />}
           <SRow icon="favorite-border" title="Last heartbeat" sub={seen === null ? 'None yet' : seen + ' s ago'} />
+          <View style={st.setLine} />
+          <Text style={st.setHead}>Sending</Text>
+          <SRow icon="undo" title="Undo send" sub="Shows Undo for a few seconds after you tap send" right={<Switch value={prefs.undo !== false} onValueChange={(v) => setPref('undo', v)} trackColor={{ true: T.tint }} accessibilityLabel="Undo send" />} />
           <View style={st.setLine} />
           <Text style={st.setHead}>Notifications</Text>
           <SRow icon="notifications-none" title="Devices registered" sub={status && status.push !== undefined ? String(status.push) : 'Not known yet'} />
@@ -222,182 +219,291 @@ function SwipeRow({ onArchive, bg, children }) {
   );
 }
 
-function Row({ t, selected, onOpen, selecting, picked, onPick }) {
-  const { act } = useMail();
-  const star = (t.flags || []).includes('star');
-  const sentBox = (t.flags || []).includes('sent') && !(t.flags || []).includes('inbox');
+function Row({ t, selected, onOpen, selecting, picked, onPick, fresh }) {
+  const { act, peekThread } = useMail();
+  const star = has('star')(t);
+  const sentBox = has('sent')(t) && !has('inbox')(t);
   const u = !!t.unread;
   const stub = String(t.id).startsWith('local-'); // a message Gmail just confirmed; the real copy replaces it in a moment
+  const inn = useRef(new Animated.Value(fresh ? 0 : 1)).current;
+  useEffect(() => { if (fresh) Animated.timing(inn, { toValue: 1, duration: 320, easing: Easing.out(Easing.cubic), useNativeDriver: true }).start(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  const files = useMemo(() => { if (!t.att) return []; const d = peekThread(t.id); return d ? d.msgs.flatMap((m) => m.atts || []) : []; }, [t]); // eslint-disable-line react-hooks/exhaustive-deps
+  const bg = picked || selected ? T.tintSoft : T.bg;
+  const pick = () => { if (!stub) { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {}); onPick(t.id); } };
   return (
-    <SwipeRow bg={picked || selected ? T.tintSoft : u ? T.bg : T.read} onArchive={() => { if (!stub && !selecting) act.archive(t.id); }}>
-    <Pressable onPress={press(() => { if (stub) return; if (selecting) onPick(t.id); else onOpen(t.id); })} onLongPress={() => { if (!stub) { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {}); onPick(t.id); } }} delayLongPress={350} style={({ pressed }) => [st.row, { backgroundColor: picked ? T.tintSoft : selected ? T.tintSoft : u ? T.bg : T.read }, pressed && !selected && !picked && { backgroundColor: '#E8EDF5' }]}>
-      {picked ? <View style={{ width: 40, height: 40, borderRadius: 20, backgroundColor: T.tint, alignItems: 'center', justifyContent: 'center' }}><Icon name="check" size={22} color="#fff" /></View> : <Avatar who={t.from} />}
+    <Animated.View style={{ opacity: inn, transform: [{ translateY: inn.interpolate({ inputRange: [0, 1], outputRange: [-18, 0] }) }] }}>
+    <SwipeRow bg={bg} onArchive={() => { if (!stub && !selecting) act.archive(t.id); }}>
+    <Pressable onPress={press(() => { if (stub) return; if (selecting) onPick(t.id); else onOpen(t.id); })} onLongPress={pick} delayLongPress={350} style={({ pressed }) => [st.row, { backgroundColor: bg }, pressed && !selected && !picked && { backgroundColor: '#EEF2F9' }]}>
+      <Pressable onPress={pick} hitSlop={6} accessibilityLabel={picked ? 'Unselect' : 'Select'}>
+        {picked ? <View style={st.tick}><Icon name="check" size={22} color="#fff" /></View> : <Avatar who={t.from} />}
+      </Pressable>
       <View style={{ flex: 1, marginLeft: 14 }}>
         <View style={{ flexDirection: 'row', alignItems: 'baseline' }}>
-          <Text numberOfLines={1} style={[st.from, u ? { fontWeight: '700', color: T.ink } : { color: T.sub }]}>{t.who && t.n > 1 ? t.who : (sentBox ? 'To: ' : '') + senderName(t.from)}</Text>
+          <Text numberOfLines={1} style={[st.from, u ? st.bold : { color: T.sub }]}>{t.who && t.n > 1 ? t.who : (sentBox ? 'To: ' : '') + senderName(t.from)}</Text>
           {t.n > 1 && <Text style={st.cnt}> {t.n}</Text>}
           <View style={{ flex: 1 }} />
-          {t.att ? <Icon name="attach-file" size={15} color={T.faint} style={{ marginRight: 2 }} /> : null}
-          <Text style={[st.when, u && { color: T.ink, fontWeight: '700' }]}>{listDate(t.date)}</Text>
+          <Text style={[st.when, u && { color: T.tint, fontWeight: '700' }]}>{listDate(t.date)}</Text>
         </View>
         <View style={{ flexDirection: 'row', alignItems: 'flex-start' }}>
           <View style={{ flex: 1 }}>
-            <Text numberOfLines={1} style={[st.subj, u ? { fontWeight: '700', color: T.ink } : { color: T.sub }]}>{t.subject}</Text>
+            <Text numberOfLines={1} style={[st.subj, u ? st.bold : { color: T.sub }]}>{t.subject}</Text>
             <Text numberOfLines={1} style={st.snip}>{t.snippet}</Text>
           </View>
-          <View style={{ alignItems: 'center', marginLeft: 8, marginTop: -2 }}>
-            <Pressable onPress={press(() => { if (!stub) act.star(t.id, !star); })} hitSlop={10}>
-              <Icon name={star ? 'star' : 'star-border'} size={22} color={star ? T.star : T.outline} />
-            </Pressable>
-          </View>
+          <Pressable onPress={press(() => { if (!stub) act.star(t.id, !star); })} hitSlop={10} accessibilityLabel={star ? 'Remove star' : 'Star'} style={{ marginLeft: 8, marginTop: 4 }}>
+            <Icon name={star ? 'star' : 'star-border'} size={22} color={star ? T.star : T.outline} />
+          </Pressable>
         </View>
+        {!!t.att && (
+          <View style={{ flexDirection: 'row', gap: 6, marginTop: 7 }}>
+            {(files.length ? files.slice(0, 2) : [{ name: 'Attachment' }]).map((a, i) => { const [ic, col] = files.length ? fileLook(a) : ['attach-file', T.faint]; return <View key={i} style={st.fchip}><Icon name={ic} size={15} color={col} /><Text numberOfLines={1} style={st.fchipT}>{a.name}</Text></View>; })}
+            {files.length > 2 && <View style={st.fchip}><Text style={st.fchipT}>+{files.length - 2}</Text></View>}
+          </View>
+        )}
       </View>
     </Pressable>
     </SwipeRow>
+    </Animated.View>
+  );
+}
+
+// the top of every list: content scrolls under it and fades out
+function Top({ ins, onH, children }) {
+  return (
+    <View pointerEvents="box-none" onLayout={(e) => onH(e.nativeEvent.layout.height)} style={st.top}>
+      <LinearGradient pointerEvents="none" colors={['#FFFFFF', '#FFFFFFF2', '#FFFFFF00']} locations={[0, 0.7, 1]} style={StyleSheet.absoluteFill} />
+      <View style={{ paddingTop: topPad(ins), paddingHorizontal: 12, paddingBottom: 10 }}>{children}</View>
+    </View>
+  );
+}
+const Chips = ({ items, value, set }) => (
+  <ScrollView horizontal keyboardShouldPersistTaps="always" showsHorizontalScrollIndicator={false} style={{ marginTop: 10 }} contentContainerStyle={{ gap: 8, paddingRight: 8 }}>
+    {items.map(([k, label]) => (
+      <Pressable key={k} onPress={press(() => set(value === k ? null : k))} style={[st.chipF, value === k && { backgroundColor: T.tintSoft, borderColor: T.tintSoft }]}>
+        {value === k && <Icon name="check" size={16} color={T.chipInk} style={{ marginRight: 4 }} />}
+        <Text style={{ fontSize: 14, color: value === k ? T.chipInk : T.sub }}>{label}</Text>
+      </Pressable>
+    ))}
+  </ScrollView>
+);
+function SearchPill({ q, setQ, placeholder, onMenu, onAvatar, ...input }) {
+  const { status } = useMail();
+  return (
+    <Glass style={st.pill}>
+      <IconBtn name="menu" onPress={onMenu} label="Menu" />
+      <TextInput value={q} onChangeText={setQ} placeholder={placeholder} placeholderTextColor={T.faint} returnKeyType="search" style={st.pillInput} autoCorrect={false} autoCapitalize="none" {...input} />
+      {q ? <IconBtn name="close" onPress={() => setQ('')} label="Clear" /> : <Pressable onPress={press(onAvatar)} hitSlop={6} style={{ marginRight: 9 }} accessibilityLabel="Account"><Avatar who={(status && status.account) || 'P'} size={34} /></Pressable>}
+    </Glass>
+  );
+}
+
+// ---------- the glass tab bar
+export function TabBar({ box, setBox }) {
+  const { status, list } = useMail();
+  const ins = useSafeAreaInsets();
+  const unread = status ? status.unread : list.filter((t) => t.unread && has('inbox')(t)).length;
+  return (
+    <View pointerEvents="box-none" style={[st.tabW, { bottom: barBottom(ins) }]}>
+      <Glass style={st.tabs} interactive>
+        {TABS.map(([k, label, icon]) => {
+          const on = box === k;
+          return (
+            <Pressable key={k} onPress={press(() => setBox(k))} accessibilityRole="tab" accessibilityState={{ selected: on }} accessibilityLabel={label} style={({ pressed }) => [st.tab, on && { backgroundColor: '#0B57D017' }, pressed && { transform: [{ scale: 0.95 }] }]}>
+              <View>
+                <Icon name={icon} size={24} color={on ? T.tint : T.sub} />
+                {k === 'inbox' && unread > 0 && <View style={st.badge}><Text style={st.badgeT}>{unread > 99 ? '99+' : unread}</Text></View>}
+              </View>
+              <Text style={{ fontSize: 11, marginTop: 1, fontWeight: on ? '700' : '500', color: on ? T.tint : T.sub }}>{label}</Text>
+            </Pressable>
+          );
+        })}
+      </Glass>
+    </View>
+  );
+}
+
+// ---------- Files: every attachment of the saved mail
+export function Files({ onMenu, onAvatar }) {
+  const { list, peekThread, savedN } = useMail();
+  const ins = useSafeAreaInsets();
+  const [q, setQ] = useState(''); const [kind, setKind] = useState(null); const [h, setH] = useState(120);
+  const all = useMemo(() => [...list].sort((a, b) => b.date - a.date).flatMap((t) => { const d = peekThread(t.id); return d ? [...d.msgs].reverse().flatMap((m) => (m.atts || []).map((a, i) => ({ key: m.id + '-' + i, a, who: (m.labels || []).includes('SENT') ? 'me' : senderName(m.from), date: m.date, subject: d.subject }))) : []; }), [list, savedN]); // eslint-disable-line react-hooks/exhaustive-deps
+  const n = q.trim().toLowerCase();
+  const data = all.filter((x) => (!kind || fileLook(x.a)[2] === kind) && (!n || (x.a.name + ' ' + x.who + ' ' + x.subject).toLowerCase().includes(n)));
+  return (
+    <View style={{ flex: 1, backgroundColor: T.bg }}>
+      <FlatList data={data} keyExtractor={(x) => x.key} keyboardDismissMode="on-drag" contentContainerStyle={{ paddingTop: h, paddingBottom: aboveBar(ins) + 10 }}
+        renderItem={({ item }) => <FileRow flat a={item.a} k={item.key} sub={item.who + ', ' + listDate(item.date)} />}
+        ListEmptyComponent={<Text style={[st.empty, { padding: 40 }]}>{all.length ? 'No matches' : 'Files people send you will be listed here.'}</Text>} />
+      <Top ins={ins} onH={setH}>
+        <SearchPill q={q} setQ={setQ} placeholder="Search files" onMenu={onMenu} onAvatar={onAvatar} />
+        <Chips items={[['pdf', 'PDFs'], ['pic', 'Pictures'], ['doc', 'Documents']]} value={kind} set={setKind} />
+      </Top>
+    </View>
+  );
+}
+
+// ---------- People: the school directory; a tap starts a message
+export function People({ onMenu, onAvatar, onCompose }) {
+  const { contacts, suggestRemote } = useMail();
+  const ins = useSafeAreaInsets();
+  const [q, setQ] = useState(''); const [busy, setBusy] = useState(false); const [h, setH] = useState(120);
+  const sorted = useMemo(() => { const key = new Map(contacts.map((c) => [c, (c.n || c.e).toLowerCase()])); return [...contacts].sort((a, b) => (key.get(a) < key.get(b) ? -1 : 1)); }, [contacts]);
+  const often = useMemo(() => [...contacts].filter((c) => c.c > 2).sort((a, b) => b.c - a.c).slice(0, 12), [contacts]);
+  const n = q.trim().toLowerCase();
+  const data = useMemo(() => (n ? sorted.filter((c) => { const s0 = (c.n + ' ' + c.e).toLowerCase(); return n.split(/\s+/).every((w) => s0.includes(w)); }) : sorted), [sorted, n]);
+  const write = (c) => onCompose({ to: c.n ? c.n.replace(/[<>,;"]/g, '') + ' <' + c.e + '>' : c.e });
+  return (
+    <View style={{ flex: 1, backgroundColor: T.bg }}>
+      <FlatList data={data} keyExtractor={(c) => c.e} keyboardDismissMode="on-drag" keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingTop: h, paddingBottom: aboveBar(ins) + 10 }} initialNumToRender={14}
+        ListHeaderComponent={!n ? (
+          <View>
+            {often.length > 0 && <Text style={st.boxLabel}>Most mailed</Text>}
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ paddingHorizontal: 10, paddingBottom: 6 }}>
+              {often.map((c) => <Pressable key={c.e} onPress={press(() => write(c))} style={{ width: 78, alignItems: 'center', paddingVertical: 6 }}><Avatar who={c.n ? c.n + ' <' + c.e + '>' : c.e} size={54} /><Text numberOfLines={1} style={{ fontSize: 12, color: T.ink, marginTop: 6, paddingHorizontal: 4 }}>{(c.n || c.e).split(' ')[0].split('@')[0]}</Text></Pressable>)}
+            </ScrollView>
+            <Text style={st.boxLabel}>{contacts.length.toLocaleString()} people</Text>
+          </View>) : null}
+        renderItem={({ item: c }) => (
+          <Pressable onPress={press(() => write(c))} accessibilityLabel={'Write to ' + (c.n || c.e)} style={({ pressed }) => [{ flexDirection: 'row', alignItems: 'center', gap: 14, paddingHorizontal: 16, paddingVertical: 9 }, pressed && { backgroundColor: '#EEF2F9' }]}>
+            <Avatar who={c.n ? c.n + ' <' + c.e + '>' : c.e} />
+            <View style={{ flex: 1 }}><Text numberOfLines={1} style={{ fontSize: 16, color: T.ink }}>{c.n || c.e.split('@')[0]}</Text><Text numberOfLines={1} style={{ fontSize: 13, color: T.faint }}>{c.e}</Text></View>
+          </Pressable>)}
+        ListEmptyComponent={<View style={{ padding: 30, alignItems: 'center', gap: 14 }}><Text style={st.empty}>{n ? 'Nobody by that name yet' : 'The directory has not arrived yet.'}</Text>
+          {!!n && <Pressable disabled={busy} onPress={async () => { setBusy(true); try { await suggestRemote(n); } finally { setBusy(false); } }} style={st.outBtn}>{busy ? <ActivityIndicator size="small" /> : <Icon name="search" size={18} color={T.sub} />}<Text style={st.outBtnT}>Search the school directory</Text></Pressable>}</View>} />
+      <Top ins={ins} onH={setH}><SearchPill q={q} setQ={setQ} placeholder="Search people" onMenu={onMenu} onAvatar={onAvatar} /></Top>
+    </View>
+  );
+}
+
+// ---------- Drafts (on this device)
+function DraftRow({ d, onOpen }) {
+  const { dropDraft } = useMail();
+  const names = [...validEmails(d.to), ...validEmails(d.cc), ...validEmails(d.bcc)].map(senderName).join(', ');
+  return (
+    <Pressable onPress={press(() => onOpen({ ...d, draftId: d.id }))} style={({ pressed }) => [st.row, pressed && { backgroundColor: '#EEF2F9' }]}>
+      <View style={[st.tick, { backgroundColor: T.fill }]}><Icon name="edit" size={20} color={T.sub} /></View>
+      <View style={{ flex: 1, marginLeft: 14 }}>
+        <View style={{ flexDirection: 'row', alignItems: 'baseline' }}><Text numberOfLines={1} style={[st.from, { flex: 1 }]}><Text style={{ color: T.red }}>Draft</Text>{names ? '  ' + names : ''}</Text><Text style={st.when}>{listDate(d.ts)}</Text></View>
+        <Text numberOfLines={1} style={[st.subj, { color: T.sub }]}>{d.subject || '(no subject)'}</Text>
+        <Text numberOfLines={1} style={st.snip}>{String(d.body || '').replace(/\s+/g, ' ').trim()}</Text>
+      </View>
+      <IconBtn name="delete-outline" size={22} onPress={() => Alert.alert('Delete this draft?', undefined, [{ text: 'Cancel', style: 'cancel' }, { text: 'Delete', style: 'destructive', onPress: () => dropDraft(d.id) }])} label="Delete draft" />
+    </Pressable>
   );
 }
 
 export function ThreadList({ box, openId, onOpen, onMenu, onAvatar, onCompose, wide }) {
-  const { list, refresh, net, search, cfg, status } = useMail();
+  const { list, refresh, net, search, cfg, drafts, act: A } = useMail();
   const ins = useSafeAreaInsets();
-  const def = BOXES.find((b) => b.key === box) || BOXES[0];
+  const def = BOXES.find((b) => b.key === box && b.test) || BOXES[0];
   const [q, setQ] = useState('');
   const [searching, setSearching] = useState(false);
   const [filt, setFilt] = useState(null);   // 'unread' | 'att' | 'star' | null
-  const [sel, setSel] = useState([]);       // ids picked with a long press
+  const [sel, setSel] = useState([]);       // ids picked with a long press or a tap on the picture
   const [remote, setRemote] = useState(null); // {q, items|null(loading)|err}
-  const abort = useRef(null);
+  const [h, setH] = useState(110);
+  const [small, setSmall] = useState(false); // the Compose button shrinks while scrolling down
+  const [away, setAway] = useState(0);       // messages that arrived while reading further down
+  const abort = useRef(null), ref = useRef(null), y = useRef(0);
   const items = useMemo(() => {
     let base = list.filter(def.test);
     if (filt === 'unread') base = base.filter((t) => t.unread);
     else if (filt === 'att') base = base.filter((t) => t.att);
-    else if (filt === 'star') base = base.filter((t) => (t.flags || []).includes('star'));
+    else if (filt === 'star') base = base.filter(has('star'));
     const needle = q.trim().toLowerCase();
-    if (!needle) return base;
-    return base.filter((t) => `${t.subject} ${t.from} ${t.snippet}`.toLowerCase().includes(needle));
+    return needle ? base.filter((t) => `${t.subject} ${t.from} ${t.snippet}`.toLowerCase().includes(needle)) : base;
   }, [list, def, q, filt]);
-  const { act: A } = useMail();
+  // rows that arrive while the list is open slide in
+  const known = useRef(null), fresh = useRef(new Set());
+  if (list.length) { if (!known.current) known.current = new Set(list.map((t) => t.id)); else for (const t of list) if (!known.current.has(t.id)) { known.current.add(t.id); if (Date.now() - t.date < 900000) fresh.current.add(t.id); } }
+  const newest = (items[0] || {}).id, seenTop = useRef(newest);
+  useEffect(() => { if (newest && seenTop.current && newest !== seenTop.current && fresh.current.has(newest)) { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {}); if (y.current > 160) setAway((n) => n + 1); } seenTop.current = newest; }, [newest]);
   const pick = (id) => setSel((cur) => (cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id]));
   const bulk = (fn) => { sel.forEach((id) => fn(id)); setSel([]); };
   const anyUnread = sel.some((id) => (list.find((t) => t.id === id) || {}).unread);
   const runRemote = async () => {
-    const s = q.trim(); if (!s) return;
-    abort.current && (abort.current.aborted = true);
+    const s0 = q.trim(); if (!s0) return;
+    if (abort.current) abort.current.aborted = true;
     const sig = { aborted: false }; abort.current = sig;
-    setRemote({ q: s, items: null });
-    try { const r = await search(s, sig); if (!sig.aborted) setRemote({ q: s, items: r || [], timeout: !r }); }
-    catch (e) { if (!sig.aborted) setRemote({ q: s, items: [], err: e.message }); }
+    setRemote({ q: s0, items: null });
+    try { const r = await search(s0, sig); if (!sig.aborted) setRemote({ q: s0, items: r || [], timeout: !r }); }
+    catch (e) { if (!sig.aborted) setRemote({ q: s0, items: [], err: e.message }); }
   };
-  useEffect(() => { if (!q.trim()) { abort.current && (abort.current.aborted = true); setRemote(null); } }, [q]);
+  useEffect(() => { if (!q.trim()) { if (abort.current) abort.current.aborted = true; setRemote(null); } }, [q]);
+  useEffect(() => { setSel([]); setFilt(null); setAway(0); setSmall(false); y.current = 0; if (ref.current) ref.current.scrollToOffset({ offset: 0, animated: false }); }, [box]);
   const [refreshing, setRefreshing] = useState(false);
-  const data = remote && remote.q === q.trim() && remote.items ? remote.items : items;
+  const data = box === 'drafts' ? drafts : remote && remote.q === q.trim() && remote.items ? remote.items : items;
+  const scrolled = (e) => { const v = e.nativeEvent.contentOffset.y, d = v - y.current; if (Math.abs(d) < 8) return; y.current = v; setSmall(v > 60 && d > 0); if (v < 60) setAway(0); };
   return (
     <View style={{ flex: 1, backgroundColor: T.bg }}>
-      <View style={{ paddingTop: topPad(ins), paddingHorizontal: 12, paddingBottom: 4 }}>
+      <FlatList
+        ref={ref} data={data} keyExtractor={(t) => t.id} keyboardDismissMode="on-drag" onScroll={scrolled} scrollEventThrottle={32}
+        extraData={[sel, openId]} renderItem={({ item }) => (box === 'drafts' ? <DraftRow d={item} onOpen={onCompose} /> : <Row t={item} fresh={fresh.current.has(item.id)} selected={wide && openId === item.id} onOpen={onOpen} selecting={sel.length > 0} picked={sel.includes(item.id)} onPick={pick} />)}
+        refreshControl={<RefreshControl refreshing={refreshing} progressViewOffset={h} onRefresh={async () => { setRefreshing(true); A.syncNow(); await refresh(); setRefreshing(false); }} />}
+        ListHeaderComponent={<Text style={st.boxLabel}>{def.key === 'inbox' ? 'Primary' : def.name}</Text>}
+        ListEmptyComponent={<View style={{ padding: 40, alignItems: 'center' }}>
+          {!cfg ? <Text style={st.empty}>This build has no iCloud key.</Text>
+            : box === 'drafts' ? <Text style={st.empty}>Messages you start and don’t send are kept here, on this device.</Text>
+            : net.busy && !list.length ? <ActivityIndicator /> : <Text style={st.empty}>{q ? 'No matches' : box === 'unread' ? 'You’re all caught up' : list.length ? `Nothing in ${def.name}` : 'Your mail will appear here once the server has synced.'}</Text>}
+        </View>}
+        contentContainerStyle={{ paddingTop: h, paddingBottom: aboveBar(ins) + 80 }}
+      />
+      <Top ins={ins} onH={setH}>
         {sel.length > 0 ? (
-          <View style={[st.pill, { backgroundColor: T.tintSoft }]}>
+          <Glass style={st.pill} tint={T.tintSoft}>
             <IconBtn name="close" onPress={() => setSel([])} label="Cancel selection" />
-            <Text style={{ flex: 1, fontSize: 18, color: T.chipInk, fontWeight: '500', marginLeft: 4 }}>{sel.length} selected</Text>
+            <Text style={{ flex: 1, fontSize: 18, color: T.chipInk, fontWeight: '500', marginLeft: 4 }}>{sel.length}</Text>
             <IconBtn name="archive" onPress={() => bulk((id) => A.archiveNow(id))} label="Archive" />
             <IconBtn name="delete-outline" onPress={() => bulk((id) => A.trashNow(id))} label="Delete" />
             <IconBtn name={anyUnread ? 'drafts' : 'mark-email-unread'} onPress={() => bulk((id) => A.markRead(id, anyUnread))} label={anyUnread ? 'Mark as read' : 'Mark as unread'} />
-          </View>
-        ) : (
-        <View style={st.pill}>
-          <IconBtn name="menu" onPress={onMenu} label="Menu" />
-          <TextInput value={q} onChangeText={setQ} placeholder="Search in mail" placeholderTextColor={T.faint} returnKeyType="search" onFocus={() => setSearching(true)} onBlur={() => setSearching(false)} onSubmitEditing={runRemote} style={st.pillInput} autoCorrect={false} autoCapitalize="none" />
-          {!!q ? <IconBtn name="close" onPress={() => setQ('')} label="Clear" /> : (
-            <Pressable onPress={press(onAvatar)} hitSlop={6} style={{ marginRight: 8 }} accessibilityLabel="Account">
-              <Avatar who={(status && status.account) || 'P'} size={32} />
-            </Pressable>
-          )}
-        </View>
-        )}
-        {sel.length === 0 && (searching || !!q || !!filt) && (
-          <ScrollView horizontal keyboardShouldPersistTaps="always" showsHorizontalScrollIndicator={false} style={{ marginTop: 10 }} contentContainerStyle={{ gap: 8, paddingRight: 8 }}>
-            {[['unread', 'Unread'], ['att', 'Attachments'], ['star', 'Starred']].map(([k, label]) => (
-              <Pressable key={k} onPress={press(() => setFilt(filt === k ? null : k))} style={[st.chipF, filt === k && { backgroundColor: T.tintSoft, borderColor: T.tintSoft }]}>
-                {filt === k && <Icon name="check" size={16} color={T.chipInk} style={{ marginRight: 4 }} />}
-                <Text style={{ fontSize: 14, color: filt === k ? T.chipInk : T.sub }}>{label}</Text>
-              </Pressable>
-            ))}
-          </ScrollView>
-        )}
+          </Glass>
+        ) : <SearchPill q={q} setQ={setQ} placeholder="Search in mail" onMenu={onMenu} onAvatar={onAvatar} onFocus={() => setSearching(true)} onBlur={() => setSearching(false)} onSubmitEditing={runRemote} />}
+        {sel.length === 0 && box !== 'drafts' && (searching || !!q || !!filt) && <Chips items={[['unread', 'Unread'], ['att', 'Attachments'], ['star', 'Starred']]} value={filt} set={setFilt} />}
         {!!q.trim() && (
           <Pressable onPress={runRemote} style={{ paddingVertical: 10, paddingHorizontal: 8 }}>
             <Text style={{ color: T.tint, fontSize: 14 }}>
-              {remote && remote.q === q.trim() ? (remote.items === null ? 'Searching all of Gmail…' : remote.err ? `Search failed: ${remote.err}` : remote.timeout ? 'No answer from the server — tap to retry' : `Gmail search: ${remote.items.length} result${remote.items.length === 1 ? '' : 's'}`) : 'Search all of Gmail for “' + q.trim() + '”'}
+              {remote && remote.q === q.trim() ? (remote.items === null ? 'Searching all of Gmail…' : remote.err ? `Search failed: ${remote.err}` : remote.timeout ? 'No answer from the server. Tap to try again.' : `Gmail search: ${remote.items.length} result${remote.items.length === 1 ? '' : 's'}`) : 'Search all of Gmail for “' + q.trim() + '”'}
             </Text>
           </Pressable>
         )}
-      </View>
-      <Text style={st.boxLabel}>{def.key === 'inbox' ? 'Primary' : def.name}</Text>
-      <FlatList
-        data={data} keyExtractor={(t) => t.id} keyboardDismissMode="on-drag"
-        extraData={sel} renderItem={({ item }) => <Row t={item} selected={wide && openId === item.id} onOpen={onOpen} selecting={sel.length > 0} picked={sel.includes(item.id)} onPick={pick} />}
-        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={async () => { setRefreshing(true); await refresh(); setRefreshing(false); }} />}
-        ListEmptyComponent={<View style={{ padding: 40, alignItems: 'center' }}>
-          {!cfg ? <Text style={st.empty}>This build has no iCloud key.</Text>
-            : net.busy && !list.length ? <ActivityIndicator /> : <Text style={st.empty}>{q ? 'No matches' : list.length ? `Nothing in ${def.name}` : 'Your mail will appear here once the server has synced.'}</Text>}
-        </View>}
-        contentContainerStyle={{ paddingBottom: ins.bottom + 96 }}
-      />
-      <Pressable onPress={press(() => onCompose())} style={({ pressed }) => [st.fab, { bottom: ins.bottom + 16 }, pressed && { backgroundColor: '#B3DEF5' }]} accessibilityLabel="Compose">
-        <Icon name="edit" size={24} color={T.chipInk} />
-        <Text style={st.fabT}>Compose</Text>
+        {away > 0 && (
+          <Pressable onPress={press(() => { setAway(0); if (ref.current) ref.current.scrollToOffset({ offset: 0, animated: true }); })} style={{ alignSelf: 'center', marginTop: 10 }}>
+            <Glass style={st.newPill} tint={T.chip}><Icon name="arrow-upward" size={17} color={T.chipInk} /><Text style={{ color: T.chipInk, fontSize: 14, fontWeight: '600' }}>{away} new</Text></Glass>
+          </Pressable>
+        )}
+      </Top>
+      <Pressable onPress={press(() => onCompose())} accessibilityRole="button" accessibilityLabel="Compose" style={({ pressed }) => [st.fabW, { bottom: aboveBar(ins) }, pressed && { transform: [{ scale: 0.96 }] }]}>
+        <Glass tint={T.chip} interactive style={[st.fab, small && { paddingHorizontal: 16 }]}>
+          <Icon name="edit" size={24} color={T.chipInk} />
+          {!small && <Text style={st.fabT}>Compose</Text>}
+        </Glass>
       </Pressable>
     </View>
   );
 }
 
 // ---------- conversation
-function AttChip({ a, k }) {
-  const { openAttachment } = useMail();
-  const [msg, setMsg] = useState('');
-  const [busy, setBusy] = useState(false);
-  const kb = a.size ? (a.size >= 1048576 ? (a.size / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(a.size / 1024)) + ' KB') : '';
-  const go = async () => {
-    if (busy) return;
-    setBusy(true); setMsg('Starting…');
-    try {
-      const r = await openAttachment(a, setMsg, k);
-      setMsg('');
-      if (await Sharing.isAvailableAsync()) await Sharing.shareAsync(r.uri, { mimeType: r.mime || undefined, dialogTitle: r.name });
-      else Alert.alert('Saved', r.name + ' was downloaded.');
-    } catch (e) { setMsg(String(e.message || e).slice(0, 90)); setTimeout(() => setMsg(''), 6000); }
-    finally { setBusy(false); }
-  };
-  return (
-    <Pressable onPress={press(go)} style={({ pressed }) => [st.attChip, pressed && { backgroundColor: '#E8EDF5' }]}>
-      <Icon name={/^image\//.test(a.mime || '') ? 'image' : /pdf/.test(a.mime || '') ? 'picture-as-pdf' : 'insert-drive-file'} size={22} color={T.sub} />
-      <View style={{ flex: 1 }}>
-        <Text style={{ color: T.ink, fontSize: 14 }} numberOfLines={1}>{a.name}</Text>
-        <Text style={{ color: msg ? T.tint : T.faint, fontSize: 12, marginTop: 1 }} numberOfLines={1}>{msg || kb || 'Tap to open'}</Text>
-      </View>
-      {busy ? <ActivityIndicator size="small" /> : <Icon name="file-download" size={22} color={T.sub} />}
-    </Pressable>
-  );
-}
-
+// ---------- conversation
 const Linked = ({ text, style }) => (
   <Text selectable style={style}>{String(text).split(/(https?:\/\/[^\s<>()"]+)/g).map((p, i) => (i % 2 ? <Text key={i} style={{ color: T.tint }} onPress={() => Linking.openURL(p).catch(() => {})}>{p}</Text> : p))}</Text>
 );
 
-function Message({ m, open, toggle, me, onReply, onMore, pending }) {
+function Message({ m, open, toggle, me, onReply, onMore, pending, sent, images }) {
   const [det, setDet] = useState(false);
   const [quoted, setQuoted] = useState(false);
   const mine = (m.labels || []).includes('SENT');
   const [fresh, older] = splitQuote(m.text);
+  const trail = m.html ? hasQuote(m) : !!older;
   const toNames = validEmails(m.to).map((a) => (parseAddr(a).email.toLowerCase() === me ? 'me' : senderName(a).split('@')[0]));
   const toLine = toNames.length ? `to ${toNames.slice(0, 2).join(', ')}${toNames.length > 2 ? ` +${toNames.length - 2}` : ''}` : 'to me';
   return (
     <View style={st.msg}>
       <Pressable onPress={toggle} style={{ flexDirection: 'row', alignItems: 'center' }}>
-        <Avatar who={m.from} />
+        <Avatar who={mine ? 'me' : m.from} />
         <View style={{ flex: 1, marginLeft: 14 }}>
           <View style={{ flexDirection: 'row', alignItems: 'baseline' }}>
             <Text style={[st.msgFrom, { flexShrink: 1 }]} numberOfLines={1}>{mine ? 'me' : senderName(m.from)}</Text>
-            <Text style={st.msgDate}>{pending ? 'Sending…' : listDate(m.date)}</Text>
+            <Text style={st.msgDate}>{pending && !sent ? 'Sending…' : listDate(m.date)}</Text>
           </View>
           {open
             ? <Pressable onPress={() => setDet(!det)} hitSlop={6} style={{ flexDirection: 'row', alignItems: 'center' }}><Text style={st.msgTo} numberOfLines={1}>{toLine}</Text><Icon name={det ? 'expand-less' : 'expand-more'} size={16} color={T.faint} /></Pressable>
@@ -416,12 +522,12 @@ function Message({ m, open, toggle, me, onReply, onMore, pending }) {
               <Text style={st.detL}>date <Text style={st.detV}>{fullDate(m.date)}</Text></Text>
             </View>
           )}
-          {!!fresh ? <Linked text={fresh} style={st.body} /> : !(m.atts || []).length && <Text style={[st.body, { color: T.faint }]}>{m.snippet || 'This message has no text (it may be a picture or an invitation).'}</Text>}
-          {!!older && (
+          {m.html ? <HtmlBody html={m.html} hideQuote={trail && !quoted} images={images} /> : !!fresh ? <Linked text={fresh} style={st.body} /> : !(m.atts || []).length && <Text style={[st.body, { color: T.faint }]}>{m.snippet || 'This message has no text (it may be a picture or an invitation).'}</Text>}
+          {trail && (
             <Pressable onPress={press(() => setQuoted(!quoted))} hitSlop={8} style={st.dots} accessibilityLabel="Show quoted text"><Icon name="more-horiz" size={20} color={T.sub} /></Pressable>
           )}
-          {!!older && quoted && <Linked text={older} style={[st.body, st.quoted]} />}
-          {(m.atts || []).map((a, i) => <AttChip key={i} a={a} k={m.id + '-' + i} />)}
+          {!m.html && !!older && quoted && <Linked text={older} style={[st.body, st.quoted]} />}
+          {(m.atts || []).map((a, i) => <FileRow key={i} a={a} k={m.id + '-' + i} />)}
         </View>
       )}
     </View>
@@ -449,14 +555,17 @@ function Skeleton({ sum }) {
   );
 }
 
-export function Conversation({ id, onBack, onCompose, wide, onGone }) {
-  const { list, loadThread, act, status, outbox, peekThread } = useMail();
+export function Conversation({ id, onBack, onCompose, wide, onGone, replyNow, onReplied }) {
+  const { list, loadThread, loadImages, act, status, outbox, peekThread } = useMail();
   const ins = useSafeAreaInsets();
   const sum = list.find((t) => t.id === id);
   const [d, setD] = useState(() => peekThread(id));
   const [loading, setLoading] = useState(!d);
   const [openIds, setOpenIds] = useState({});
   const opened = useRef(null);
+  const [images, setImages] = useState(null);
+  const [unfold, setUnfold] = useState(false);
+  useEffect(() => { let on = true; if (d && d.img) loadImages(id, d).then((m) => { if (on && m) setImages(m); }); return () => { on = false; }; }, [id, d && d.img]); // eslint-disable-line react-hooks/exhaustive-deps
   const show = (t) => {
     if (!t || !t.msgs || !t.msgs.length) return;
     setD(t); setLoading(false);
@@ -470,7 +579,6 @@ export function Conversation({ id, onBack, onCompose, wide, onGone }) {
     return () => { s.aborted = true; };
   }, [id, sum && (sum.c || sum.h)]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (sum && sum.unread) act.markRead(id, true); }, [id]); // eslint-disable-line react-hooks/exhaustive-deps
-  if (!sum && !d) return <View style={{ flex: 1, backgroundColor: T.bg }} />;
   const msgs = (d && d.msgs) || [];
   const flat = (x) => String(x || '').replace(/\s+/g, '').slice(0, 60);
   // my just-sent replies, until the server's copy of the conversation has them
@@ -482,11 +590,14 @@ export function Conversation({ id, onBack, onCompose, wide, onGone }) {
     const last = [...msgs].reverse().find((m) => !(m.labels || []).includes('SENT')) || msgs[msgs.length - 1];
     if (!last) return;
     const lastAny = msgs[msgs.length - 1];
-    const to = [last.from];
+    const tidy = (a) => { const p = parseAddr(a); return p.email.includes('@') ? (p.name && p.name !== p.email ? p.name.replace(/[<>,;"]/g, ' ').replace(/\s+/g, ' ').trim() + ' <' + p.email + '>' : p.email) : a; };
+    const mineLast = (last.labels || []).includes('SENT');
+    const to = mineLast ? validEmails(last.to) : [tidy(last.from)];
     const cc = [];
     if (all) [...validEmails(last.to), ...validEmails(last.cc)].forEach((a) => { if (parseAddr(a).email.toLowerCase() !== me && !to.some((x) => parseAddr(x).email === parseAddr(a).email)) cc.push(a); });
-    onCompose({ to: to.join(', '), cc: cc.join(', '), subject: rePrefix(d.subject), body: quoteFor(lastAny), threadId: id, inReplyTo: lastAny.msgid, references: lastAny.refs });
+    onCompose({ to: to.join(', '), cc: cc.join(', '), subject: rePrefix(d.subject), quote: quoteFor(lastAny), threadId: id, inReplyTo: lastAny.msgid, references: lastAny.refs });
   };
+  useEffect(() => { if (replyNow && msgs.length) { onReplied(); replyTo(false); } }, [replyNow, msgs.length]); // eslint-disable-line react-hooks/exhaustive-deps
   const fwd = () => { const m = msgs[msgs.length - 1]; if (m) onCompose({ subject: fwdPrefix(d.subject), body: `\n\n---------- Forwarded message ----------\nFrom: ${m.from}\nDate: ${fullDate(m.date)}\nSubject: ${m.subject}\nTo: ${m.to}\n\n${m.text}` }); };
   const confirmTrash = () => Alert.alert('Move to Trash?', 'This conversation will be moved to Trash in Gmail.', [{ text: 'Cancel', style: 'cancel' }, { text: 'Move to Trash', style: 'destructive', onPress: () => { act.trash(id); onGone(); } }]);
   const more = () => Alert.alert('', undefined, [
@@ -504,7 +615,7 @@ export function Conversation({ id, onBack, onCompose, wide, onGone }) {
         <IconBtn name="mark-email-unread" onPress={() => { act.markRead(id, false); onGone(); }} label="Mark as unread" />
         <IconBtn name="more-vert" onPress={more} label="More" />
       </View>
-      <ScrollView contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: ins.bottom + 40 }}>
+      <ScrollView contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: barBottom(ins) + 90 }}>
         <View style={{ flexDirection: 'row', alignItems: 'flex-start', marginTop: 8 }}>
           <Text style={st.convTitle}>{(d && d.subject) || (sum && sum.subject)}</Text>
           <IconBtn name={star ? 'star' : 'star-border'} color={star ? T.star : T.outline} onPress={() => act.star(id, !star)} label="Star" />
@@ -512,247 +623,51 @@ export function Conversation({ id, onBack, onCompose, wide, onGone }) {
         {inInbox && <View style={st.chipRow}><View style={st.chipLbl}><Text style={st.chipLblT}>Inbox</Text></View></View>}
         {loading && !msgs.length && <Skeleton sum={sum} />}
         {!loading && !msgs.length && <Text style={st.empty}>This conversation isn’t available yet. Pull down in the list to refresh, or try again in a moment.</Text>}
-        {msgs.map((m) => <Message key={m.id} m={m} me={me} open={!!openIds[m.id]} toggle={() => setOpenIds((o) => ({ ...o, [m.id]: !o[m.id] }))} onReply={() => replyTo(false)} onMore={more} />)}
-        {waiting.map((o) => <Message key={o.msg.id} m={o.msg} me={me} open pending toggle={() => {}} />)}
-        {!!msgs.length && (
-          <View style={st.replyRow}>
-            <Pressable onPress={press(() => replyTo(false))} style={({ pressed }) => [st.outBtn, pressed && { backgroundColor: '#0000000F' }]}><Icon name="reply" size={18} color={T.sub} /><Text style={st.outBtnT}>Reply</Text></Pressable>
-            <Pressable onPress={press(() => replyTo(true))} style={({ pressed }) => [st.outBtn, pressed && { backgroundColor: '#0000000F' }]}><Icon name="reply-all" size={18} color={T.sub} /><Text style={st.outBtnT}>Reply all</Text></Pressable>
-            <Pressable onPress={press(fwd)} style={({ pressed }) => [st.outBtn, pressed && { backgroundColor: '#0000000F' }]}><Icon name="forward" size={18} color={T.sub} /><Text style={st.outBtnT}>Forward</Text></Pressable>
-          </View>
-        )}
+        {msgs.map((m, i) => (!unfold && msgs.length > 4 && i > 0 && i < msgs.length - 2 ? (i === 1 ? (
+          <Pressable key="fold" onPress={press(() => setUnfold(true))} style={st.fold} accessibilityLabel={'Show ' + (msgs.length - 3) + ' more messages'}><View style={st.foldN}><Text style={{ color: T.sub, fontSize: 14, fontWeight: '500' }}>{msgs.length - 3}</Text></View><Text style={{ color: T.faint, fontSize: 14 }}>older messages</Text></Pressable>) : null) : <Message images={images} key={m.id} m={m} me={me} open={!!openIds[m.id]} toggle={() => setOpenIds((o) => ({ ...o, [m.id]: !o[m.id] }))} onReply={() => replyTo(false)} onMore={more} />))}
+        {waiting.map((o) => <Message key={o.msg.id} m={o.msg} me={me} open pending sent={o.sent} toggle={() => {}} />)}
       </ScrollView>
+      {!!msgs.length && (
+        <View pointerEvents="box-none" style={[st.tabW, { bottom: barBottom(ins) }]}>
+          <Glass style={st.replyBar} interactive>
+            <Pressable onPress={press(() => replyTo(false))} style={({ pressed }) => [st.rb, pressed && st.rbOn]}><Icon name="reply" size={21} color={T.ink} /><Text style={st.rbT}>Reply</Text></Pressable>
+            {validEmails(msgs[msgs.length - 1].to).length + validEmails(msgs[msgs.length - 1].cc).length > 1 && <Pressable onPress={press(() => replyTo(true))} style={({ pressed }) => [st.rb, pressed && st.rbOn]}><Icon name="reply-all" size={21} color={T.ink} /><Text style={st.rbT}>Reply all</Text></Pressable>}
+            <Pressable onPress={press(fwd)} style={({ pressed }) => [st.rb, pressed && st.rbOn]}><Icon name="forward" size={21} color={T.ink} /><Text style={st.rbT}>Forward</Text></Pressable>
+          </Glass>
+        </View>
+      )}
     </View>
   );
 }
 
-// ---------- "Undo" bar after archive / delete (the request is only sent when it times out)
-export function UndoBar() {
-  const { undo, undoLast } = useMail();
+// ---------- the pop-up at the bottom: sending / sent / undo, archived / undo, draft saved
+export function Pops({ notice, onReopen, onView, raised }) {
+  const { sends, clearSend, online, undo, undoLast, act } = useMail();
   const ins = useSafeAreaInsets();
-  const a = useRef(new Animated.Value(0)).current;
-  const last = useRef(undo); if (undo) last.current = undo;
-  useEffect(() => { Animated.timing(a, { toValue: undo ? 1 : 0, duration: 180, useNativeDriver: false }).start(); }, [!!undo]); // eslint-disable-line react-hooks/exhaustive-deps
-  const u = undo || last.current;
-  if (!u) return null;
-  return (
-    <Animated.View pointerEvents={undo ? 'auto' : 'none'} style={[st.undo, { bottom: ins.bottom + 84, opacity: a, transform: [{ translateY: a.interpolate({ inputRange: [0, 1], outputRange: [20, 0] }) }] }]}>
-      <Text style={{ color: '#E3E3E3', fontSize: 14, flex: 1 }}>{u.label}</Text>
-      <Pressable onPress={press(undoLast)} hitSlop={10}><Text style={{ color: '#A8C7FA', fontSize: 14, fontWeight: '700' }}>Undo</Text></Pressable>
-    </Animated.View>
-  );
-}
-
-// ---------- "Sending…" banner: hovers at the top of the screen until Gmail has sent the message; the app underneath stays usable
-export function SendBanner() {
-  const { sends, clearSend, online } = useMail();
-  const ins = useSafeAreaInsets();
-  const slide = useRef(new Animated.Value(0)).current;   // 0 hidden, 1 shown
-  const spin = useRef(new Animated.Value(0)).current;
-  const bar = useRef(new Animated.Value(0)).current;
-  const check = useRef(new Animated.Value(0)).current;
-  const ring = useRef(new Animated.Value(0)).current;
-  const active = sends.filter((s) => s.status === 'sending' || s.status === 'queued');
-  const failed = sends.filter((s) => s.status === 'failed');
-  const done = sends.filter((s) => s.status === 'sent');
-  const phase = active.length ? 'sending' : failed.length ? 'failed' : done.length ? 'sent' : null;
-  const shown = useRef(null);
-  if (phase) shown.current = { phase, active, failed, done };
-  const [vis, setVis] = useState(false);
-  useEffect(() => {
-    if (phase) { setVis(true); Animated.spring(slide, { toValue: 1, useNativeDriver: true, friction: 9, tension: 70 }).start(); }
-    else Animated.timing(slide, { toValue: 0, duration: 240, easing: Easing.in(Easing.cubic), useNativeDriver: true }).start(({ finished }) => finished && setVis(false));
-  }, [!!phase]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => {
-    if (phase !== 'sending') return undefined;
-    const a = Animated.loop(Animated.timing(spin, { toValue: 1, duration: 900, easing: Easing.linear, useNativeDriver: true }));
-    const b = Animated.loop(Animated.timing(bar, { toValue: 1, duration: 1300, easing: Easing.inOut(Easing.quad), useNativeDriver: true }));
-    a.start(); b.start();
-    return () => { a.stop(); b.stop(); };
-  }, [phase]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => { // finished results stay a moment, then leave
-    if (phase === 'sent') {
-      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-      check.setValue(0); ring.setValue(0);
-      Animated.spring(check, { toValue: 1, friction: 3.5, tension: 170, useNativeDriver: true }).start();
-      Animated.timing(ring, { toValue: 1, duration: 650, easing: Easing.out(Easing.quad), useNativeDriver: true }).start();
-    }
-    if (phase !== 'sent' && phase !== 'failed') return undefined;
-    const ids = (phase === 'sent' ? done : failed).map((s) => s.id);
-    const t = setTimeout(() => ids.forEach(clearSend), phase === 'failed' ? 4500 : 2800);
+  const [, tick] = useState(0);
+  const cur = sends[sends.length - 1];
+  useEffect(() => { // what is over leaves after a moment; an undone message opens again
+    for (const s0 of sends) if (s0.status === 'undone') { clearSend(s0.id); onReopen({ ...s0.draft, restored: true }); }
+    if (!cur) return undefined;
+    if (cur.status === 'sent') Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+    if (cur.status !== 'sent' && cur.status !== 'failed') { const t = setTimeout(() => tick((n) => n + 1), Math.max(50, 3600 - (Date.now() - cur.at))); return () => clearTimeout(t); }
+    const t = setTimeout(() => sends.filter((x) => x.status === 'sent' || x.status === 'failed').forEach((x) => clearSend(x.id)), cur.status === 'sent' ? 4000 : 6000);
     return () => clearTimeout(t);
-  }, [phase, done.length, failed.length]); // eslint-disable-line react-hooks/exhaustive-deps
-  const cur = shown.current;
-  if (!vis || !cur) return null;
-  const rot = spin.interpolate({ inputRange: [0, 1], outputRange: ['0deg', '360deg'] });
-  const first = (cur.active[0] || cur.failed[0] || cur.done[0]) || {};
-  const who = (first.to || first.bcc || '').split(',')[0].replace(/<.*>/, '').trim();
-  const n = cur.active.length;
-  const title = cur.phase === 'sending' ? (n > 1 ? `Sending ${n} messages…` : 'Sending…') : cur.phase === 'sent' ? 'Send done' : 'Couldn’t send message';
-  const sub = cur.phase === 'sending' ? (cur.active.some((x) => x.uploading) ? 'Uploading attachment…' : !online ? 'Waiting for the server…' : n === 1 && who ? 'To ' + who : '') : cur.phase === 'failed' ? 'See the notice below to retry' : (who ? 'To ' + who : '');
-  return (
-    <View pointerEvents="none" style={[st.sbWrap, { top: ins.top + 8 }]}>
-      <Animated.View style={[st.sb, cur.phase === 'sent' && { backgroundColor: '#1B5E36' }, { opacity: slide, transform: [{ translateY: slide.interpolate({ inputRange: [0, 1], outputRange: [-90, 0] }) }, { scale: slide.interpolate({ inputRange: [0, 1], outputRange: [0.92, 1] }) }] }]}>
-        <View style={{ width: 34, alignItems: 'center' }}>
-          {cur.phase === 'sending' ? <Animated.View style={{ transform: [{ rotate: rot }] }}><Icon name="autorenew" size={24} color="#A8C7FA" /></Animated.View>
-            : cur.phase === 'sent' ? (<View style={{ width: 34, height: 34, alignItems: 'center', justifyContent: 'center' }}>
-                <Animated.View style={{ position: 'absolute', width: 30, height: 30, borderRadius: 15, borderWidth: 2, borderColor: '#6DD58C', opacity: ring.interpolate({ inputRange: [0, 1], outputRange: [0.7, 0] }), transform: [{ scale: ring.interpolate({ inputRange: [0, 1], outputRange: [1, 2.2] }) }] }} />
-                <Animated.View style={{ transform: [{ scale: check.interpolate({ inputRange: [0, 1], outputRange: [0.2, 1] }) }] }}><Icon name="check-circle" size={32} color="#8FE3AB" /></Animated.View>
-              </View>)
-              : <Icon name="error" size={26} color="#F2B8B5" />}
-        </View>
-        <View style={{ marginLeft: 12, flexShrink: 1 }}>
-          <Text style={st.sbT}>{title}</Text>
-          {!!sub && <Text style={st.sbS} numberOfLines={1}>{sub}</Text>}
-        </View>
-        {cur.phase === 'sending' && (
-          <View style={st.sbTrack}><Animated.View style={[st.sbBar, { transform: [{ translateX: bar.interpolate({ inputRange: [0, 1], outputRange: [-120, 300] }) }] }]} /></View>
-        )}
-      </Animated.View>
-    </View>
-  );
-}
-
-// ---------- compose
-export function Compose({ draft, onClose }) {
-  const { act, contacts, suggestRemote, status } = useMail();
-  const ins = useSafeAreaInsets();
-  const [focus, setFocus] = useState('to');
-  const [dirBusy, setDirBusy] = useState('');
-  const [to, setTo] = useState(draft.to || '');
-  const [cc, setCc] = useState(draft.cc || '');
-  const [subject, setSubject] = useState(draft.subject || '');
-  const [body, setBody] = useState(draft.body || '');
-  const [more, setMore] = useState(!!draft.cc);
-  const [bcc, setBcc] = useState('');
-  const bodyRef = useRef(null);
-  const [typed, setTyped] = useState(false);
-  const [files, setFiles] = useState([]);
-  const MAX = 8 * 1024 * 1024;
-  const addFiles = async (picked) => {
-    const out = [...files];
-    for (const p of picked) {
-      let size = p.size || 0;
-      if (!size) { try { const i = await FS.getInfoAsync(p.uri); size = i.size || 0; } catch { /* unknown */ } }
-      out.push({ ...p, size });
-    }
-    if (out.length > 6) return Alert.alert('Too many files', 'Attach up to 6 files per message.');
-    if (out.reduce((n, x) => n + (x.size || 0), 0) > MAX) return Alert.alert('Too big', 'Attachments can be up to 8 MB in total.');
-    setFiles(out);
-  };
-  const pickFiles = async () => { try { const r = await DocumentPicker.getDocumentAsync({ multiple: true, copyToCacheDirectory: true }); if (!r.canceled) await addFiles(r.assets.map((a) => ({ uri: a.uri, name: a.name, mime: a.mimeType || 'application/octet-stream', size: a.size || 0 }))); } catch (e) { Alert.alert('Could not open files', String(e.message || e)); } };
-  const pickPhotos = async () => { try { const r = await ImagePicker.launchImageLibraryAsync({ allowsMultipleSelection: true, quality: 0.8, mediaTypes: ['images'] }); if (!r.canceled) await addFiles(r.assets.map((a, i) => ({ uri: a.uri, name: a.fileName || ('photo-' + Date.now() + '-' + i + '.jpg'), mime: a.mimeType || 'image/jpeg', size: a.fileSize || 0 }))); } catch (e) { Alert.alert('Could not open photos', String(e.message || e)); } };
-  const attach = () => Alert.alert('Attach', undefined, [{ text: 'Photos', onPress: pickPhotos }, { text: 'Files', onPress: pickFiles }, { text: 'Cancel', style: 'cancel' }]);
-  const field = focus === 'bcc' ? bcc : focus === 'cc' ? cc : to;
-  const token = lastToken(field);
-  const taken = [...validEmails(to), ...validEmails(cc), ...validEmails(bcc)];
-  const all = useMemo(() => matchContacts(contacts, token, 5000, taken), [contacts, token, to, cc, bcc]); // eslint-disable-line react-hooks/exhaustive-deps
-  const picks = all.slice(0, 6);
-  const choose = (c) => {
-    const entry = c.n ? `${c.n.replace(/[<>,"]/g, '')} <${c.e}>` : c.e;
-    Haptics.selectionAsync().catch(() => {});
-    (focus === 'bcc' ? setBcc : focus === 'cc' ? setCc : setTo)((v) => replaceLastToken(v, entry));
-  };
-  // everyone who matches what is typed, into Bcc (so replies are not sent to the whole list), at most 100 per message
-  const addAll = () => {
-    const group = all.slice(0, 100);
-    setMore(true); setFocus('bcc');
-    setBcc((v) => { const base = v.replace(/[,\s]+$/, ''); return (base ? base + ', ' : '') + group.map((c) => c.e).join(', ') + ', '; });
-    setTo((v) => (lastToken(v) && focus === 'to' ? v.slice(0, v.lastIndexOf(',') + 1) : v));
-    setCc((v) => (lastToken(v) && focus === 'cc' ? v.slice(0, v.lastIndexOf(',') + 1) : v));
-    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-  };
-  const asked = useRef({});
-  useEffect(() => {
-    if (!typed || token.length < 3 || token.includes('@') || picks.length >= 3 || asked.current[token]) return undefined;
-    const t = setTimeout(() => { asked.current[token] = 1; setDirBusy(token); suggestRemote(token).finally(() => setDirBusy((b) => (b === token ? '' : b))); }, 500);
-    return () => clearTimeout(t);
-  }, [token, typed]); // eslint-disable-line react-hooks/exhaustive-deps
-  const askDirectory = async () => { const q = token; setDirBusy(q); try { await suggestRemote(q); } finally { setDirBusy(''); } };
-  const send = () => {
-    const tos = validEmails(to), ccs = validEmails(cc), bccs = validEmails(bcc);
-    if (!tos.length && !bccs.length) return Alert.alert('Add a recipient', 'Type an email address in To.');
-    if (tos.length + ccs.length + bccs.length > 100) return Alert.alert('Too many recipients', 'Send to at most 100 people per message (Gmail limits bulk mail).');
-    const bad = [...tos, ...ccs, ...bccs].find((x) => !looksEmail(x));
-    if (bad) return Alert.alert('Check the address', `“${bad}” doesn’t look like an email address.`);
-    const go = () => { act.send({ to: tos.join(', '), cc: ccs.join(', '), bcc: bccs.join(', '), subject, body, threadId: draft.threadId, inReplyTo: draft.inReplyTo, references: draft.references, files }); Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {}); onClose(); };
-    if (!subject.trim() && !draft.threadId) Alert.alert('Send without a subject?', undefined, [{ text: 'Cancel', style: 'cancel' }, { text: 'Send', onPress: go }]); else go();
-  };
-  const cancel = () => { if (!body.trim() && !to.trim() && !subject.trim()) return onClose(); Alert.alert('Discard this message?', undefined, [{ text: 'Keep editing', style: 'cancel' }, { text: 'Discard', style: 'destructive', onPress: onClose }]); };
-  const rec = { keyboardType: 'email-address', autoCapitalize: 'none', autoCorrect: false, style: st.input };
-  return (
-    <Modal visible animationType="slide" presentationStyle="fullScreen" onRequestClose={cancel}>
-      <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={{ flex: 1, backgroundColor: T.bg }}>
-        <View style={[st.compBar, { paddingTop: topPad(ins) }]}>
-          <IconBtn name="arrow-back" onPress={cancel} label="Close" />
-          <View style={{ flex: 1 }} />
-          <IconBtn name="attach-file" onPress={attach} label="Attach" />
-          <IconBtn name="send" color={T.tint} onPress={send} label="Send" />
-        </View>
-        <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: ins.bottom + 40 }}>
-          <View style={st.field}><Text style={st.fieldL}>From</Text><Text style={[st.input, { color: T.ink }]} numberOfLines={1}>{(status && status.account) || 'me'}</Text></View>
-          <View style={st.field}>
-            <Text style={st.fieldL}>To</Text>
-            <TextInput value={to} onChangeText={(v) => { setTyped(true); setTo(v); }} onFocus={() => setFocus('to')} autoFocus={!draft.to} {...rec} />
-            <IconBtn name={more ? 'expand-less' : 'expand-more'} onPress={() => setMore(!more)} label="Show Cc and Bcc" />
-          </View>
-          {more && <View style={st.field}><Text style={st.fieldL}>Cc</Text><TextInput value={cc} onChangeText={(v) => { setTyped(true); setCc(v); }} onFocus={() => setFocus('cc')} {...rec} /></View>}
-          {more && <View style={st.field}><Text style={st.fieldL}>Bcc</Text><TextInput value={bcc} onChangeText={(v) => { setTyped(true); setBcc(v); }} onFocus={() => setFocus('bcc')} {...rec} /></View>}
-          {typed && token.length >= 1 && (
-            <View style={st.picks}>
-              {picks.map((c) => (
-                <Pressable key={c.e} onPress={() => choose(c)} style={({ pressed }) => [st.pick, pressed && { backgroundColor: T.read }]}>
-                  <Avatar who={c.n ? `${c.n} <${c.e}>` : c.e} size={36} />
-                  <View style={{ flex: 1 }}>
-                    <Text style={st.pickName} numberOfLines={1}>{c.n || c.e.split('@')[0]}</Text>
-                    <Text style={st.pickMail} numberOfLines={1}>{c.e}</Text>
-                  </View>
-                </Pressable>
-              ))}
-              {token.length >= 2 && all.length >= 2 && (
-                <Pressable onPress={addAll} style={st.pick}>
-                  <Icon name="group-add" size={22} color={T.tint} style={{ width: 36, textAlign: 'center' }} />
-                  <Text style={{ color: T.tint, fontSize: 14, flex: 1 }}>Add all {Math.min(all.length, 100)} matching “{token}” to Bcc{all.length > 100 ? ` (first 100 of ${all.length})` : ''}</Text>
-                </Pressable>
-              )}
-              {token.length >= 2 && (
-                <Pressable onPress={askDirectory} disabled={!!dirBusy} style={st.pick}>
-                  {dirBusy === token ? <ActivityIndicator style={{ width: 36 }} /> : <Icon name="search" size={22} color={T.tint} style={{ width: 36, textAlign: 'center' }} />}
-                  <Text style={{ color: T.tint, fontSize: 14, flex: 1 }}>
-                    {dirBusy === token ? 'Searching the school directory…' : `${picks.length ? 'Search' : 'No match yet. Search'} the school directory for “${token}”`}
-                  </Text>
-                </Pressable>
-              )}
-            </View>
-          )}
-          <View style={st.field}><TextInput value={subject} onChangeText={setSubject} placeholder="Subject" placeholderTextColor={T.faint} style={[st.input, { fontSize: 17 }]} /></View>
-          {files.length > 0 && (
-            <View style={{ paddingHorizontal: 16, paddingBottom: 8 }}>
-              {files.map((x, i) => (
-                <View key={i} style={st.attChip}>
-                  <Icon name="attach-file" size={20} color={T.sub} />
-                  <Text style={{ flex: 1, color: T.ink, fontSize: 14 }} numberOfLines={1}>{x.name}</Text>
-                  <Text style={{ color: T.faint, fontSize: 12 }}>{x.size >= 1048576 ? (x.size / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round((x.size || 0) / 1024)) + ' KB'}</Text>
-                  <IconBtn name="close" size={20} onPress={() => setFiles(files.filter((_, j) => j !== i))} label="Remove" />
-                </View>
-              ))}
-            </View>
-          )}
-          <TextInput ref={bodyRef} value={body} onChangeText={setBody} multiline autoFocus={!!draft.to} textAlignVertical="top" style={st.compBody} placeholder="Compose email" placeholderTextColor={T.faint} />
-        </ScrollView>
-      </KeyboardAvoidingView>
-    </Modal>
-  );
+  }, [cur && cur.id, cur && cur.status]); // eslint-disable-line react-hooks/exhaustive-deps
+  const n = sends.filter((x) => x.status === 'sending' || x.status === 'queued').length;
+  let show = null;
+  if (cur && (cur.status === 'sending' || cur.status === 'queued')) {
+    const can = cur.undo && (cur.uploading || !online || Date.now() - cur.at < 3500);
+    show = { busy: true, text: n > 1 ? `Sending ${n} messages…` : 'Sending…', sub: cur.uploading ? 'Uploading the attachment' : !online ? 'Waiting for the server' : '', ...(can ? { btn: 'Undo', onBtn: () => act.undoSend(cur) } : {}) };
+  } else if (cur && cur.status === 'undoing') show = { busy: true, text: 'Undoing…' };
+  else if (cur && cur.status === 'sent') show = { icon: 'check-circle', color: T.green, text: cur.late ? 'Too late to undo, it was sent' : 'Sent', ...(cur.threadId ? {} : { btn: 'View', onBtn: () => { clearSend(cur.id); onView(); } }) };
+  else if (cur && cur.status === 'failed') show = { icon: 'error', color: T.red, text: 'Not sent', sub: cur.err };
+  else if (undo) show = { text: undo.label, btn: 'Undo', onBtn: undoLast };
+  else if (notice) show = notice;
+  return <Pop show={show} bottom={raised ? aboveBar(ins) : Math.max(ins.bottom, 12)} />;
 }
 
 const st = StyleSheet.create({
-  // send banner
-  undo: { position: 'absolute', left: 16, right: 16, flexDirection: 'row', alignItems: 'center', backgroundColor: T.dark, borderRadius: 12, paddingHorizontal: 16, paddingVertical: 14, zIndex: 40, elevation: 8, shadowColor: '#000', shadowOpacity: 0.25, shadowRadius: 10, shadowOffset: { width: 0, height: 3 } },
-  sbWrap: { position: 'absolute', left: 0, right: 0, alignItems: 'center', zIndex: 100 },
-  sb: { flexDirection: 'row', alignItems: 'center', minWidth: 240, maxWidth: 420, paddingVertical: 14, paddingLeft: 18, paddingRight: 24, borderRadius: 30, backgroundColor: T.dark, overflow: 'hidden', shadowColor: '#000', shadowOpacity: 0.3, shadowRadius: 18, shadowOffset: { width: 0, height: 6 }, elevation: 10 },
-  sbT: { color: '#E3E3E3', fontSize: 15, fontWeight: '600' }, sbS: { color: '#9AA0A6', fontSize: 13, marginTop: 1 },
-  sbTrack: { position: 'absolute', left: 0, right: 0, bottom: 0, height: 3, backgroundColor: '#ffffff1A', overflow: 'hidden' },
-  sbBar: { width: 120, height: 3, backgroundColor: '#A8C7FA' },
   // drawer + sheet
   drawerWrap: { ...StyleSheet.absoluteFillObject, zIndex: 60, elevation: 60 },
   drawer: { position: 'absolute', left: 0, top: 0, bottom: 0, backgroundColor: '#F6F8FC', borderTopRightRadius: 16, borderBottomRightRadius: 16, overflow: 'hidden' },
@@ -767,20 +682,31 @@ const st = StyleSheet.create({
   banner: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 14, paddingVertical: 9 },
   bannerText: { flex: 1, fontSize: 13 }, bannerBtn: { color: T.tint, fontWeight: '600', fontSize: 14, marginRight: 8 },
   // list
-  pill: { flexDirection: 'row', alignItems: 'center', backgroundColor: T.pill, borderRadius: 28, height: 52, paddingLeft: 4 },
-  pillInput: { outlineWidth: 0, outlineStyle: 'none', flex: 1, fontSize: 17, color: T.ink, paddingVertical: 0, marginLeft: 2 },
+  pill: { flexDirection: 'row', alignItems: 'center', borderRadius: 27, height: 54, paddingLeft: 4 },
+  pillInput: { outlineWidth: 0, outlineStyle: 'none', flex: 1, minWidth: 0, fontSize: 17, color: T.ink, paddingVertical: 0, marginLeft: 2 },
   chipF: { flexDirection: 'row', alignItems: 'center', height: 34, paddingHorizontal: 14, borderRadius: 10, borderWidth: 1, borderColor: T.line, backgroundColor: T.bg },
-  attChip: { flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: T.read, borderRadius: 12, paddingHorizontal: 12, paddingVertical: 10, marginTop: 8, borderWidth: hair, borderColor: T.line },
   boxLabel: { fontSize: 12, color: T.sub, fontWeight: '500', paddingHorizontal: 16, paddingTop: 10, paddingBottom: 6 },
   setHead: { fontSize: 13, fontWeight: '700', color: T.tint, paddingHorizontal: 20, paddingTop: 22, paddingBottom: 4 },
   setLine: { height: hair, backgroundColor: T.line, marginTop: 10, marginLeft: 20 },
   swipeBg: { ...StyleSheet.absoluteFillObject, backgroundColor: '#1E8E3E', flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 24 },
-  row: { flexDirection: 'row', paddingVertical: 11, paddingLeft: 16, paddingRight: 16 },
+  row: { flexDirection: 'row', paddingVertical: 11, paddingLeft: 16, paddingRight: 16 }, bold: { fontWeight: '700', color: T.ink },
+  tick: { width: 40, height: 40, borderRadius: 20, backgroundColor: T.tint, alignItems: 'center', justifyContent: 'center' },
+  fchip: { flexDirection: 'row', alignItems: 'center', gap: 6, height: 30, maxWidth: 150, paddingHorizontal: 10, borderRadius: 15, borderWidth: 1, borderColor: '#C4C7C5' }, fchipT: { fontSize: 13, color: T.sub, flexShrink: 1 },
+  top: { position: 'absolute', top: 0, left: 0, right: 0, zIndex: 10 },
+  newPill: { flexDirection: 'row', alignItems: 'center', gap: 6, height: 36, paddingHorizontal: 16, borderRadius: 18 },
+  tabW: { position: 'absolute', left: 14, right: 14, alignItems: 'center', zIndex: 20 },
+  tabs: { flexDirection: 'row', alignItems: 'center', width: '100%', maxWidth: 460, height: BAR, borderRadius: BAR / 2, paddingHorizontal: 6 },
+  tab: { flex: 1, height: BAR - 12, borderRadius: (BAR - 12) / 2, alignItems: 'center', justifyContent: 'center' },
+  badge: { position: 'absolute', left: 14, top: -5, minWidth: 18, height: 18, borderRadius: 9, paddingHorizontal: 4, backgroundColor: '#B3261E', alignItems: 'center', justifyContent: 'center' }, badgeT: { color: '#fff', fontSize: 11, fontWeight: '700' },
+  replyBar: { flexDirection: 'row', alignItems: 'center', height: 56, borderRadius: 28, paddingHorizontal: 6, maxWidth: 460 },
+  rb: { flexDirection: 'row', alignItems: 'center', gap: 8, height: 44, paddingHorizontal: 16, borderRadius: 22 }, rbOn: { backgroundColor: '#0000000F' }, rbT: { fontSize: 15, fontWeight: '500', color: T.ink },
+  fold: { flexDirection: 'row', alignItems: 'center', gap: 14, paddingVertical: 10, borderTopWidth: hair, borderTopColor: T.line }, foldN: { width: 40, height: 40, borderRadius: 20, borderWidth: 1, borderColor: '#C4C7C5', alignItems: 'center', justifyContent: 'center' },
   from: { fontSize: 16, flexShrink: 1 }, cnt: { fontSize: 13, color: T.faint },
   when: { fontSize: 12, color: T.faint, marginLeft: 8 },
   subj: { fontSize: 14.5, marginTop: 1 }, snip: { fontSize: 14, color: T.faint, marginTop: 1 },
   empty: { color: T.sub, textAlign: 'center', fontSize: 15, lineHeight: 21 },
-  fab: { position: 'absolute', right: 16, height: 56, borderRadius: 16, backgroundColor: T.chip, flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 20, shadowColor: '#000', shadowOpacity: 0.25, shadowRadius: 8, shadowOffset: { width: 0, height: 3 }, elevation: 6 },
+  fabW: { position: 'absolute', right: 16, zIndex: 15 },
+  fab: { height: 56, borderRadius: 28, flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 20 },
   fabT: { fontSize: 15, fontWeight: '600', color: T.chipInk },
   // conversation
   convBar: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 4, minHeight: 56 },
@@ -797,12 +723,4 @@ const st = StyleSheet.create({
   replyRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 14, paddingTop: 16, borderTopWidth: hair, borderTopColor: T.line },
   outBtn: { flexDirection: 'row', alignItems: 'center', gap: 8, height: 40, paddingHorizontal: 18, borderRadius: 20, borderWidth: 1, borderColor: T.outline },
   outBtnT: { fontSize: 14, fontWeight: '500', color: T.sub },
-  // compose
-  compBar: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 4, paddingBottom: 4 },
-  field: { flexDirection: 'row', alignItems: 'center', paddingLeft: 16, paddingRight: 4, minHeight: 52, borderBottomWidth: hair, borderBottomColor: T.line },
-  fieldL: { width: 52, color: T.faint, fontSize: 15 }, input: { outlineWidth: 0, outlineStyle: 'none', flex: 1, fontSize: 16, color: T.text, paddingVertical: 12 },
-  picks: { borderBottomWidth: hair, borderBottomColor: T.line, backgroundColor: T.bg },
-  pick: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 16, paddingVertical: 8 },
-  pickName: { fontSize: 15, color: T.ink, fontWeight: '500' }, pickMail: { fontSize: 13, color: T.faint },
-  compBody: { outlineWidth: 0, outlineStyle: 'none', fontSize: 16, color: T.text, minHeight: 320, padding: 16, lineHeight: 23 },
 });

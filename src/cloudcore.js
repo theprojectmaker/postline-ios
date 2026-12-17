@@ -10,7 +10,7 @@
 //   pl-s-<opId>     a search result (same shape as the list)
 //   pl-inbox        the app's requests {ops:[{id,t,ts,...}]} written with compare-and-swap
 import { signedHeaders } from './cksign.js';
-import { seal, unseal } from './seal.js';
+import { seal, unseal, unsealSoft } from './seal.js';
 
 const HOST = 'https://api.apple-cloudkit.com';
 export const TYPE = 'LibraryMeta';
@@ -84,7 +84,7 @@ export async function readList(cfg, prefix, parts) {
       ver = v; pieces.push(r.fields.json.value);
     }
   }
-  return { items: unseal(cfg.k, pieces.join('')), ver };
+  return { items: await unsealSoft(cfg.k, pieces.join('')), ver };
 }
 
 /** One conversation (or null when the bridge has not written it yet). */
@@ -100,10 +100,16 @@ export async function readThreads(cfg, ids) {
   const out = [];
   for (const r of recs) {
     if (!r || !r.fields || !r.fields.json) continue;
-    try { out.push(unseal(cfg.k, r.fields.json.value)); } catch { /* skip */ }
+    try { out.push(await unsealSoft(cfg.k, r.fields.json.value)); } catch { /* skip */ }
   }
   return out;
 }
+
+const readSoft = async (cfg, name) => { const [rec] = await lookup(cfg, [name], 45000); return rec && rec.fields && rec.fields.json ? unsealSoft(cfg.k, rec.fields.json.value) : null; };
+/** The pictures inside one conversation {address: data URI}. */
+export const readImages = (cfg, id) => readSoft(cfg, `pl-i-${id}`);
+/** One group of profile pictures {email: base64}. */
+export const readAvatars = (cfg, g) => readSoft(cfg, `pl-av-${g}`);
 
 /** A directory-suggestion answer the bridge wrote for request `id` (null until it exists). */
 export async function readGlobal(cfg, id) {

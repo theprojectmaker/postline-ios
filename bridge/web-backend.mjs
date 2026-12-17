@@ -379,7 +379,7 @@ export async function makeWebBackend(cfg, log = console.log) {
       } finally { used = Date.now(); }
     };
     const job = (fn) => { const r = q.then(() => step(fn)); q = r.catch(() => {}); return r; };
-    return { run: (fn) => { const r = job(fn); r.then(() => job(park), () => job(async () => {})).catch(() => {}); return r; }, warm: () => job(async () => {}).catch((e) => log('warm tab', String(e.message).split('\n')[0].slice(0, 80))) };
+    return { run: (fn) => { const r = job(fn); r.then(() => job(park), () => job(async () => {})).catch(() => {}); return r; }, warm: () => job(async () => true).catch((e) => { log('warm tab', String(e.message).split('\n')[0].slice(0, 80)); return false; }) };
   }
   const parkInbox = async (p) => { if ((await p.evaluate(() => location.hash).catch(() => '')) !== HASH.inbox) { await go(HASH.inbox, p); await waitView('inbox', p); } };
   const parkComposer = async (p) => {
@@ -418,7 +418,7 @@ export async function makeWebBackend(cfg, log = console.log) {
       at('listIds done');
       return ids;
     }),
-    warm: () => Promise.all([newTab.warm(), replyTab.warm(), liveTab.warm()]),
+    warm: async () => { for (const t of [newTab, liveTab, replyTab]) for (let i = 0; i < 4; i++) { if (await t.warm()) break; await sleep(8000); } log('warm tabs ready'); }, // one after the other: together they overload the machine
     fetchThread: async (id, { live } = {}) => { const out = await (live ? liveTab.run : run)(async (tab) => {
       const t = await readThread(id, live ? tab : page);
       if (!t.msgs.length) throw new Error('Thread not found');

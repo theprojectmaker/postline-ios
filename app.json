@@ -14,7 +14,9 @@
       "infoPlist": {
         "ITSAppUsesNonExemptEncryption": false,
         "UIBackgroundModes": [
-          "remote-notification"
+          "remote-notification",
+          "fetch",
+          "processing"
         ],
         "UIStatusBarHidden": true,
         "UIViewControllerBasedStatusBarAppearance": false,
@@ -27,15 +29,16 @@
     },
     "plugins": [
       "expo-font",
-      "expo-notifications"
+      "expo-notifications",
+      "expo-background-task"
     ],
     "splash": {
-      "backgroundColor": "#E0305F",
+      "backgroundColor": "#FFFFFF",
       "image": "./assets/splash.png",
       "resizeMode": "contain"
     },
     "owner": "solomonsasson",
-    "runtimeVersion": "shell-2",
+    "runtimeVersion": "shell-3",
     "updates": {
       "url": "https://u.expo.dev/21d149c3-60cd-45cc-8ee1-1275ff65ff35",
       "checkAutomatically": "ON_LOAD",
