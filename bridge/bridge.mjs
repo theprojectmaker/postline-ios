@@ -83,6 +83,7 @@ async function detailRecord(id, live = false) {
   return { summary, item: { name: `pl-t-${id}`, json, ver } };
 }
 
+for (const t of Object.values(S.sums)) if (t.n >= 100) { t.n = 1; S.ver = 0; } // counts once read from digits in the subject line; ver 0 = publish the list again
 const START = Date.now();
 let lastTickDone = Date.now();
 let publishing = false, pendingForce = false, lastPublish = 0, info = { unread: 0 };

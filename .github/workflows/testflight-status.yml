@@ -1,0 +1,32 @@
+# Read-only: asks Apple what state the newest TestFlight builds are in. Prints build numbers and states, nothing else.
+name: TestFlight status
+on: workflow_dispatch
+permissions: {}
+jobs:
+  status:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          KID: ${{ secrets.ASC_KEY_ID }}
+          ISS: ${{ secrets.ASC_ISSUER_ID }}
+          KEY: ${{ secrets.ASC_API_KEY }}
+        run: |
+          cat > s.mjs <<'JS'
+          import { createPrivateKey, sign } from 'node:crypto';
+          const b = (o) => Buffer.from(JSON.stringify(o)).toString('base64url'), n = Math.floor(Date.now() / 1000);
+          const h = b({ alg: 'ES256', kid: process.env.KID, typ: 'JWT' }) + '.' + b({ iss: process.env.ISS, iat: n, exp: n + 600, aud: 'appstoreconnect-v1' });
+          const t = h + '.' + sign('sha256', Buffer.from(h), { key: createPrivateKey(process.env.KEY), dsaEncoding: 'ieee-p1363' }).toString('base64url');
+          const get = async (p) => { const r = await fetch('https://api.appstoreconnect.apple.com/v1/' + p, { headers: { authorization: 'Bearer ' + t } }); const j = await r.json(); if (!r.ok) console.log(p.split('?')[0], r.status, (j.errors || []).map((e) => e.title + ': ' + e.detail).join(' | ')); return j; };
+          const A = '6837041051';
+          const j = await get(`builds?filter[app]=${A}&sort=-uploadedDate&limit=4&include=buildBetaDetail`);
+          for (const x of j.data || []) { const d = (j.included || []).find((i) => i.id === x.relationships.buildBetaDetail?.data?.id); console.log('BUILD', x.attributes.version, x.attributes.processingState, x.attributes.uploadedDate, 'internal:', d?.attributes.internalBuildState, 'compliance:', x.attributes.usesNonExemptEncryption); }
+          const top = (j.data || [])[0];
+          if (top) { const d = await get(`builds/${top.id}/buildBetaDetail`); console.log("NEWEST", top.attributes.version, JSON.stringify(d.data?.attributes || null), "expired:", top.attributes.expired, "min iOS:", top.attributes.minOsVersion);
+            const bg = await get(`builds/${top.id}?include=betaGroups,individualTesters`); console.log("NEWEST in groups:", (bg.included || []).map((x) => x.type).join(",") || "none listed"); }
+          const u = await get(`apps/${A}/buildUploads?limit=10&sort=-uploadedDate`);
+          for (const x of u.data || []) console.log('UPLOAD', x.attributes.cfBundleVersion, JSON.stringify(x.attributes.state));
+          const g = await get(`betaGroups?filter[app]=${A}`);
+          for (const x of g.data || []) console.log('GROUP internal', x.attributes.isInternalGroup, 'all builds', x.attributes.hasAccessToAllBuilds);
+          JS
+          node s.mjs
