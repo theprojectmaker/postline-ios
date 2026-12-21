@@ -65,6 +65,29 @@ export async function makeWebBackend(cfg, log = console.log) {
 
   // ---- list rows -> summaries (also the change signature)
   const rows = new Map(); // id -> summary from the latest list view
+  // Reading a conversation here marks it read in Gmail. It goes in this list first and only leaves it once Gmail shows it unread again
+  // (or the user marked it read), so the app never sees the moment in between.
+  const keepUnread = new Map(); // id -> since
+  const holding = (id) => { const t = keepUnread.get(id); if (t && Date.now() - t > 5 * 60000) { keepUnread.delete(id); log('keep unread: gave up on', id.slice(-6)); return false; } return !!t; };
+  async function restoreUnread(id, p) { // in the same tab that opened it: that one knows at once that the mail is read now
+    for (let n = 0; n < 4 && keepUnread.has(id); n++) {
+      try {
+        if ((await p.evaluate(() => location.hash)) !== HASH.inbox) { await go(HASH.inbox, p); await waitView('inbox', p); }
+        const row = p.locator(`tr.zA:visible:has([data-legacy-thread-id="${id}"])`).first();
+        if (!(await row.count())) { keepUnread.delete(id); return; } // archived or deleted meanwhile
+        const isUnread = () => row.evaluate((e) => e.classList.contains('zE'));
+        if (await isUnread()) { await sleep(1200); if (await isUnread() && n > 0) { keepUnread.delete(id); return; } if (await isUnread()) continue; } // the list can be a moment behind
+        await row.locator('div[role="checkbox"]').first().click({ timeout: 5000 });
+        await sleep(300);
+        await p.locator('div[role="button"][aria-label="Mark as unread"]:visible').first().click({ timeout: 4000 }).catch(() => {});
+        for (let i = 0; i < 12 && !(await isUnread()); i++) await sleep(250);
+        const ok = await isUnread();
+        if ((await row.locator('div[role="checkbox"]').first().getAttribute('aria-checked').catch(() => '')) === 'true') await row.locator('div[role="checkbox"]').first().click({ timeout: 3000 }).catch(() => {});
+        if (ok) { keepUnread.delete(id); log('kept unread', id.slice(-6), 'try ' + (n + 1)); return; }
+      } catch (e) { if (e.frozen || crashed(e)) throw e; log('keep unread', id.slice(-6), String(e.message).split('\n')[0].slice(0, 80)); }
+      await sleep(1000);
+    }
+  }
   async function readRowsOn(p, max) {
     const raw = await p.evaluate(() => [...document.querySelectorAll('tr.zA')].filter((tr) => tr.offsetParent !== null).map((tr) => {
       const idEl = tr.querySelector('[data-legacy-thread-id]');
@@ -81,10 +104,11 @@ export async function makeWebBackend(cfg, log = console.log) {
         unread: tr.classList.contains('zE'),
         star: !!tr.querySelector('.T-KT-Jp, [aria-label="Starred"]'),
         att: !!tr.querySelector('.brd, [aria-label*="ttachment"]'),
-        count: ((tr.querySelector('.bx0, .bqe') || {}).innerText || '').replace(/[^\d]/g, ''),
+        count: ((tr.querySelector('.yW .bx0, .yX .bx0') || {}).innerText || '').replace(/[^\d]/g, ''),
         who: [...new Set([...tr.querySelectorAll('.yW span[email]')].map((x) => x.innerText.trim()).filter(Boolean))].join(', '),
       };
     }));
+    for (const r of raw) if (r.id && !r.unread && holding(r.id)) r.unread = true; // opened by this server a moment ago, about to be unread again
     return raw.filter((r) => r.id).slice(0, max);
   }
   const readRows = (max) => { at('readRows'); return readRowsOn(page, max); };
@@ -98,10 +122,9 @@ export async function makeWebBackend(cfg, log = console.log) {
   let unreadCount = 0, lastInbox = 0;
 
   // Opens a conversation by clicking its row in whichever list shows it (a direct URL does not open multi-message threads).
-  const wasUnread = new Set(); // conversations that were unread when this server opened them
   const DBG = !!process.env.PL_DEBUG; let L0 = Date.now(); const lap = (l) => { if (DBG) console.log('    +' + String(Date.now() - L0).padStart(6) + 'ms', l); };
-  async function openThread(id, p = page) {
-    at('openThread'); L0 = Date.now(); wasUnread.delete(id);
+  async function openThread(id, p = page, forUser = false) {
+    at('openThread'); L0 = Date.now();
     for (const slug of ['inbox', 'sent', 'starred']) {
       if ((await p.evaluate(() => location.hash).catch(() => '')) !== HASH[slug]) { await go(HASH[slug], p); await waitView(slug, p); }
       const row = p.locator(`tr.zA:visible:has([data-legacy-thread-id="${id}"])`).first();
@@ -110,7 +133,7 @@ export async function makeWebBackend(cfg, log = console.log) {
         lap('row found');
         await row.scrollIntoViewIfNeeded({ timeout: 2500 }).catch(() => {});
         lap('scrolled');
-        if (await row.evaluate((e) => e.classList.contains('zE')).catch(() => false)) wasUnread.add(id);
+        if (!forUser && await row.evaluate((e) => e.classList.contains('zE')).catch(() => false)) keepUnread.set(id, Date.now());
         await row.click({ position: { x: 300, y: 12 }, timeout: 8000 });
         lap('clicked');
         return true;
@@ -269,10 +292,13 @@ export async function makeWebBackend(cfg, log = console.log) {
   }
   // Presses Send, then WAITS for Gmail to confirm: its "Message sent" toast, or the composer closing. No confirmation = not sent:
   // the half-written message is left as a draft and the request is retried (never reported as sent).
-  async function pressSendAndConfirm(sendBtn, p = page) {
+  async function pressSendAndConfirm(sendBtn, p = page, op = {}) {
     at('send');
     const toast = p.locator('div[role="alert"]:has-text("Message sent"), span.bAq:has-text("Message sent")');
     const old = (await toast.count()) > 0; // still showing from the message before: then only the composer closing counts
+    await sendBtn.waitFor({ timeout: 10000 });
+    if (op.dead) throw new Error('given up');
+    op.pressed = true; // from here on a retry could send it twice
     await sendBtn.click({ timeout: 10000 });
     const t0 = Date.now();
     for (let i = 0; i < 110; i++) { // up to ~22 s
@@ -301,7 +327,8 @@ export async function makeWebBackend(cfg, log = console.log) {
     }
     await sleep(2000 + Math.round(total / 500000) * 1000); // ...so give the upload itself time to finish (about 0.5 MB/s, a safe pace)
   }
-  async function pressSend(dlg, p) { await pressSendAndConfirm(dlg.locator('div[role="button"][aria-label^="Send"]').first(), p); }
+  async function pressSend(dlg, p, op) { await pressSendAndConfirm(dlg.locator('div[role="button"][aria-label^="Send"]').first(), p, op); }
+  const stepper = (op) => { const t0 = Date.now(); let l = t0; const steps = []; op.steps = steps; return (name) => { const n = Date.now(); steps.push(`${name} ${n - l}`); l = n; }; };
   // ---- people search: Gmail's own recipient suggestions (includes the school directory), on a second tab so mail work is never blocked
   // three tabs share the work (each handles one query at a time), so the whole school directory can be crawled quickly
   const dirs = Array.from({ length: cfg.dirTabs || 3 }, () => ({ page: null, queue: Promise.resolve(), busy: 0 }));
@@ -431,7 +458,7 @@ export async function makeWebBackend(cfg, log = console.log) {
         msgid: '', refs: '', unread: false, labels: (t.me && m.email && m.email.toLowerCase() === t.me) ? ['SENT'] : ['INBOX'], text: (m.text || '').slice(0, 60000), html: m.html || '', atts: [...(m.atts || []), ...((m.inl || []).filter((x) => !(m.atts || []).some((a) => a.url === x.url)).map((x, i) => ({ name: x.name || ('image-' + (i + 1) + '.jpg'), mime: mimeOf(x.name), url: x.url, sizeText: '' })))].slice(0, 12).map((a) => ({ name: decName(a.name), mime: a.mime, url: a.url, size: sizeOf(a.sizeText) })), snippet: (m.text || '').replace(/\s+/g, ' ').slice(0, 100),
       }));
       const last = msgs[msgs.length - 1];
-      if (wasUnread.delete(id)) { run(() => listAction(id, 'Mark as unread')).catch((e) => log('keep unread', String(e.message).split('\n')[0].slice(0, 80))); } // reading it here must not mark it read
+      if (keepUnread.has(id)) (live ? liveTab.run : run)((tab) => restoreUnread(id, live ? tab : page)).catch((e) => log('keep unread', String(e.message).split('\n')[0].slice(0, 80))); // reading it here must not mark it read
       const summary = { ...base, id, h: base.h || String(last.date), subject: t.subject || base.subject || '(no subject)', n: msgs.length, date: last.date || base.date || Date.now(), snippet: base.snippet || last.snippet, from: base.from || last.from, unread: !!base.unread, flags: base.flags || ['all'], att: !!base.att };
       return { summary, detail: { id, h: summary.h, c: summary.c || '', subject: summary.subject, msgs, flags: summary.flags, rev: 3 }, pics: t.pics || [], imgs: [...new Set([...t.msgs].reverse().flatMap((m) => m.imgs || []))] };
     });
@@ -439,7 +466,7 @@ export async function makeWebBackend(cfg, log = console.log) {
       return out; },
     unread: async () => unreadCount,
     summaryOf: (id) => rows.get(id),
-    mark: (id, read) => run(() => (read ? listAction(id, 'Mark as read').catch(() => {}) : listAction(id, 'Mark as unread'))),
+    mark: (id, read) => (read && keepUnread.delete(id), run)(() => (read ? listAction(id, 'Mark as read').catch(() => {}) : listAction(id, 'Mark as unread'))),
     archive: (id) => run(() => listAction(id, 'Archive')),
     spam: (id) => run(() => listAction(id, 'Report spam')),
     download: (url) => run(async () => { const r = await ctx.request.get(url, { timeout: 90000, maxRedirects: 8 }); if (!r.ok()) throw new Error('Gmail answered ' + r.status() + ' for the attachment'); return Buffer.from(await r.body()); }),
@@ -453,22 +480,23 @@ export async function makeWebBackend(cfg, log = console.log) {
     // op.gate (optional) is asked right before Send is pressed: true = the user tapped Undo, throw the draft away
     send: (op) => (op.threadId ? replyTab : newTab).run(async (p) => {
       if (op.threadId) {
-        await openThread(op.threadId, p); await p.waitForSelector('h2.hP:visible', { timeout: 15000 });
+        const lapS = stepper(op); await openThread(op.threadId, p, true); lapS('opened'); await p.waitForSelector('h2.hP:visible', { timeout: 15000 });
         const all = !!(op.cc && String(op.cc).trim());
         await p.locator(all ? 'span[role="link"][aria-label*="Reply all"], div[aria-label="Reply all"], [data-tooltip="Reply all"]' : 'span[role="link"]:has-text("Reply"), div[aria-label="Reply"], [data-tooltip="Reply"]').last().click({ timeout: 10000 });
         const box = p.locator('div[aria-label="Message Body"], div[role="textbox"][g_editable="true"]').last();
-        await box.waitFor();
+        await box.waitFor(); lapS('composer');
         await box.click();
-        await box.fill(ownPart(op.body));
-        await attachFiles(op.files, p);
+        await box.fill(ownPart(op.body)); lapS('typed');
+        await attachFiles(op.files, p); lapS('files');
         if (op.gate && await op.gate()) { await discard(p); return { cancelled: 1 }; }
-        await pressSendAndConfirm(p.locator('div[role="button"][aria-label^="Send"]:visible').last(), p);
+        await pressSendAndConfirm(p.locator('div[role="button"][aria-label^="Send"]:visible').last(), p, op); lapS('sent');
         return { via: 'reply' };
       }
-      const dlg = await compose(op, p);
-      await attachFiles(op.files, p);
+      const lapS = stepper(op);
+      const dlg = await compose(op, p); lapS('typed');
+      await attachFiles(op.files, p); lapS('files');
       if (op.gate && await op.gate()) { await discard(p); return { cancelled: 1 }; }
-      await pressSend(dlg, p);
+      await pressSend(dlg, p, op); lapS('sent');
       return { via: 'compose' };
     }),
     search: (q) => run(async () => {

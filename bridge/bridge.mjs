@@ -240,7 +240,7 @@ async function execute(op) {
       if (!String(op.to || '').trim() && !String(op.bcc || '').trim()) throw new Error('No recipient');
       if (!(op.att && op.att.length)) return { res: await mail.send(op), mail: true };
       const staged = await stageFiles(op);
-      try { return { res: await mail.send({ ...op, files: staged.files }), mail: true }; }
+      try { return { res: await mail.send(Object.assign(op, { files: staged.files })), mail: true }; }
       finally { try { fs.rmSync(staged.dir, { recursive: true, force: true }); } catch { /* ignore */ } }
     }
     case 'att': { // the app wants to open an attachment: download it from Gmail and hand it over in chunks
@@ -281,7 +281,7 @@ const undone = { ok: false, err: 'Undone', res: { cancelled: 1 } };
 
 async function runSend(op, seen) {
   S.inflight[op.id] = Date.now(); save();
-  const gate = !op.undo ? null : async () => { // true = Undo was tapped
+  const gate = op.dry ? async () => true : !op.undo ? null : async () => { // true = Undo was tapped
     for (;;) {
       const last = Date.now() - seen >= UNDO_MS;
       const ops = await inboxOps().catch(() => null);
@@ -292,9 +292,13 @@ async function runSend(op, seen) {
   };
   let out;
   for (let n = 1; ; n++) {
-    try { const r = await execute({ ...op, gate }); out = r.res && r.res.cancelled ? { ...undone } : { ok: true, res: r.res }; log(out.ok ? 'op ok' : 'op cancelled', 'send', op.id, 'in ' + (Date.now() - seen) + ' ms'); break; }
+    const job = { ...op, gate };
+    try { const r = await execute(job); out = r.res && r.res.cancelled ? { ...undone } : { ok: true, res: r.res }; log(out.ok ? 'op ok' : 'op cancelled', 'send', op.id, 'in ' + (Date.now() - seen) + ' ms;', (job.steps || []).join(', ')); break; }
     catch (e) {
+      job.dead = true; // whatever is still going on in that tab may no longer press Send
       const m = String(e.message).split('\n')[0];
+      log('send steps', op.id, (job.steps || []).join(', ') || 'none', job.pressed ? '| Send pressed' : '| Send not pressed');
+      if (!job.pressed && !/refused|No recipient/.test(m) && n < 3) { log('op will retry send', op.id, '(' + n + ')', m.slice(0, 80)); await sleep(1000); continue; } // nothing went out yet: safe to do again
       if (/browser has been closed|context or browser|Target page, context|Timeout|Navigation|net::|crash/i.test(e.message) && !/did not confirm/.test(m) && n < 4) { log('op will retry send', op.id, '(' + n + ')', m.slice(0, 80)); await sleep(1500); continue; }
       // after Send was pressed without an answer, trying again could send it twice: say so instead
       out = { ok: false, err: /did not confirm/.test(m) ? 'Gmail did not confirm this message. Check Sent before sending it again.' : m.slice(0, 160) }; log('op FAILED send', op.id, m); break;
