@@ -114,12 +114,14 @@ export function Compose({ draft, onClose }) {
 
   const ready = taken.length > 0;
   const send = () => {
+    if (ended.current) return undefined;
     const tos = validEmails(to), ccs = validEmails(cc), bccs = validEmails(bcc);
     if (!tos.length && !bccs.length) return Alert.alert('Add a recipient', 'Type a name or an email address in To.');
     if (tos.length + ccs.length + bccs.length > 100) return Alert.alert('Too many recipients', 'Send to at most 100 people per message (Gmail limits bulk mail).');
     const bad = [...tos, ...ccs, ...bccs].find((x) => !looksEmail(x));
     if (bad) return Alert.alert('Check the address', `“${bad}” doesn’t look like an email address.`);
     const go = () => {
+      if (ended.current) return; // several taps while the phone was busy are still one message
       ended.current = true; dropDraft(did);
       act.send({ to: tos.join(', '), cc: ccs.join(', '), bcc: bccs.join(', '), subject, body: body + (quote || ''), threadId: draft.threadId, inReplyTo: draft.inReplyTo, references: draft.references, files, draft: pack() });
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {}); onClose();

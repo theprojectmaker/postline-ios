@@ -32,10 +32,11 @@ const topPad = (ins) => (ins.top > 30 ? ins.top - 12 : ins.top) + 6; // status b
 const connText = (cfg, online, status) => (!cfg ? 'No iCloud key in this build' : online ? 'Connected through iCloud' : status ? 'The Postline server is offline' : 'Waiting for the bridge');
 // ---------- status banner (connection problems, failed sends)
 export function Banner() {
-  const { net, online, failed, status, dismissFailed, retryFailed, cfg } = useMail();
+  const { net, online, failed, status, dismissFailed, retryFailed, cfg, pushOff } = useMail();
   const ins = useSafeAreaInsets();
   const rows = [];
   if (status && status.needsSignIn) rows.push({ k: 'signin', c: T.red, t: 'The server lost its Gmail login, so mail is paused until it is signed in again.' });
+  if (pushOff) rows.push({ k: 'push', c: T.amber, t: 'Notifications are turned off for this app on this device.', open: true });
   if (!cfg) rows.push({ k: 'nokey', c: T.red, t: 'This build has no iCloud key. Install the latest TestFlight build.' });
   else if (!net.ok && net.at) rows.push({ k: 'net', c: T.amber, t: 'Can’t reach iCloud right now. Showing saved mail.' });
   else if (status && !online) rows.push({ k: 'pc', c: T.amber, t: 'The Postline server is offline. New mail is paused; anything you send will go out when it’s back.' });
@@ -48,6 +49,7 @@ export function Banner() {
         <View key={r.k} style={[st.banner, { backgroundColor: r.c + '1F' }]}>
           <Icon name={r.f ? 'error-outline' : 'info-outline'} size={18} color={r.c} />
           <Text style={[st.bannerText, { color: T.text }]}>{r.t}</Text>
+          {r.open && <Pressable onPress={() => Linking.openSettings().catch(() => {})} hitSlop={8}><Text style={st.bannerBtn}>Turn on</Text></Pressable>}
           {r.f && (<>
             <Pressable onPress={() => retryFailed(r.f)} hitSlop={8}><Text style={st.bannerBtn}>Retry</Text></Pressable>
             <Pressable onPress={() => dismissFailed(r.f.op.id)} hitSlop={8}><Icon name="close" size={18} color={T.sub} /></Pressable>

@@ -46,6 +46,7 @@ export function MailProvider({ children }) {
   const [savedN, setSavedN] = useState(0);           // grows when conversations were saved (attachment names in the list, Files tab)
   const savedSoon = useRef(null);
   const noteSaved = () => { if (!savedSoon.current) savedSoon.current = setTimeout(() => { savedSoon.current = null; setSavedN((n) => n + 1); }, 400); };
+  const [pushOff, setPushOff] = useState(false);     // iOS does not let this app show notifications
   const [drafts, setDrafts] = useState([]);          // unfinished messages, kept on this device
   const [prefs, setPrefsState] = useState({ undo: true });
   const prefsRef = useRef(prefs); prefsRef.current = prefs;
@@ -118,7 +119,7 @@ export function MailProvider({ children }) {
           try { const { items, ver } = await readList(c.cfg, 'pl-contacts', st.cparts); c.cver = ver; setContacts(items); jset(K.contacts, { ver, items }); } catch { /* try next round */ }
         }
         if (st.av && !c.avBusy) { c.avBusy = true; syncPeople(c.cfg, st.av).then((any) => { if (any) setPics({ ...people }); }).catch(() => {}).finally(() => { c.avBusy = false; }); }
-        if (Platform.OS !== 'web' && st.unread !== c.badge) { c.badge = st.unread; Notifications.setBadgeCountAsync(st.unread || 0).catch(() => {}); }
+        if (Platform.OS !== 'web' && st.unread !== c.badge && (st.unread || AppState.currentState === 'active')) { c.badge = st.unread; /* 0 also clears the notification list, so never in the background */ Notifications.setBadgeCountAsync(st.unread || 0).catch(() => {}); }
         // requests the bridge has answered
         const h = st.handled || {};
         setSends((cur) => {
@@ -292,6 +293,9 @@ export function MailProvider({ children }) {
     (async () => {
       try {
         const p = await Notifications.requestPermissionsAsync();
+        setPushOff(!p.granted);
+        const i = p.ios || {}, said = `notifications ${p.granted ? 'allowed' : 'OFF'} status=${i.status} alert=${i.allowsAlert} style=${i.alertStyle} lock=${i.allowsDisplayOnLockScreen} center=${i.allowsDisplayInNotificationCenter} sound=${i.allowsSound}`;
+        if ((await jget('pl.pushSaid', '')) !== said) { enqueue({ t: 'diag', msg: said }); jset('pl.pushSaid', said); }
         if (!p.granted) return;
         let token = await jget('pl.pushToken', '');
         try { token = (await Promise.race([Notifications.getExpoPushTokenAsync(), sleep(8000).then(() => { throw new Error('no answer'); })])).data || token; jset('pl.pushToken', token); } catch { /* that server is blocked here */ }
@@ -328,7 +332,7 @@ export function MailProvider({ children }) {
   const online = demo.isDemo() || !!(status && ago(status.ts) < 150000);
   const value = { contacts, suggestRemote, sends, clearSend: (id) => setSends((c) => c.filter((s) => s.id !== id)), cfg: cfg || (demo.isDemo() ? { demo: 1 } : null), list: visible, status, net, online, pending, failed, dismissFailed: (id) => setFailed((c) => c.filter((f) => f.op.id !== id)),
     retryFailed: (f) => { setFailed((c) => c.filter((x) => x.op.id !== f.op.id)); { const { id, ts, ...rest } = f.op; enqueue(rest); }; },
-    undo, undoLast, openAttachment, outbox, peekThread, loadImages, pics, savedN, drafts, saveDraft, dropDraft, prefs, setPref,
+    undo, undoLast, openAttachment, outbox, peekThread, loadImages, pics, savedN, pushOff, drafts, saveDraft, dropDraft, prefs, setPref,
     refresh, act, loadThread, search, bump: () => bump((x) => x + 1) };
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

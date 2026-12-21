@@ -300,15 +300,26 @@ export async function makeWebBackend(cfg, log = console.log) {
     if (op.dead) throw new Error('given up');
     op.pressed = true; // from here on a retry could send it twice
     await sendBtn.click({ timeout: 10000 });
-    const t0 = Date.now();
-    for (let i = 0; i < 110; i++) { // up to ~22 s
+    const t0 = Date.now(); let asked = false, again = false;
+    for (let i = 0; Date.now() - t0 < 25000; i++) {
       await sleep(200);
       if (!old && await toast.count()) { await sleep(150); return; }
       const open = await p.locator('div[aria-label="Message Body"]:visible, div[role="textbox"][g_editable="true"]:visible').count();
       if (!open && Date.now() - t0 > 900) { await sleep(250); return; }
-      const err = await p.locator('div[role="alertdialog"], div.Kj-JD:has-text("couldn")').first().innerText().catch(() => '');
+      if (open && !again && Date.now() - t0 > 6000) { // the message is still open, so the click did not send it: Gmail's own shortcut
+        again = true; at('send again');
+        await p.locator('div[aria-label="Message Body"]:visible, div[role="textbox"][g_editable="true"]:visible').last().press('Control+Enter', { timeout: 4000 }).catch(() => {});
+      }
+      // read at once: a Playwright innerText() on a missing box waits 20 s, which missed the short "Message sent" note
+      const err = await p.evaluate(() => [...document.querySelectorAll('div[role="alertdialog"], div.Kj-JD')].filter((d) => d.offsetParent !== null).map((d) => d.innerText || '').join(' ')).catch(() => '');
+      if (err && !asked && /without (a |the )?(subject|text|attach)|forgot|did you mean to attach|send anyway/i.test(err)) { // Gmail asks back: the user already said "send"
+        asked = true;
+        await p.locator('div[role="alertdialog"]:visible, div.Kj-JD:visible').last().locator('button, [role="button"]').filter({ hasText: /^(OK|Send|Send anyway)$/i }).first().click({ timeout: 4000 }).catch(() => {});
+        continue;
+      }
       if (/couldn|not found|invalid|can.?t send|error/i.test(err)) { await p.keyboard.press('Escape').catch(() => {}); throw new Error('Gmail refused to send: ' + err.split('\n')[0].slice(0, 100)); }
     }
+    log('send not confirmed:', JSON.stringify(await p.evaluate(() => { const v = (x) => [...document.querySelectorAll(x)].filter((n) => n.offsetParent !== null); return { composers: v('div[role="textbox"][g_editable="true"]').length, sendButtons: v('div[role="button"][aria-label^="Send"]').map((b) => b.getAttribute('aria-label').slice(0, 30)), dialogs: v('div[role="alertdialog"], div[role="dialog"]').length }; }).catch(() => 0)));
     await p.keyboard.press('Escape').catch(() => {});
     throw new Error('Timeout: Gmail did not confirm the send');
   }

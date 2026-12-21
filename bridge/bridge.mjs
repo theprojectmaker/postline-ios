@@ -274,6 +274,7 @@ async function execute(op) {
 
 /** CloudKit -> Gmail. Each request id runs once, even across restarts. */
 const UNDO_MS = 3500;         // how long "Undo" works; the message is typed into Gmail meanwhile, so it costs almost no time
+const sentKeys = new Map();   // what was sent lately, to catch the same message arriving twice
 const running = new Set();    // sends being worked on right now
 let sendQ = Promise.resolve();
 const inboxOps = async () => { const [rec] = await ck.lookup(['pl-inbox']); return ((ck.jsonOf(rec) || {}).ops || []).filter((o) => o && o.id); };
@@ -322,6 +323,12 @@ async function processOps() {
       log('op INTERRUPTED (not repeated)', op.t, op.id); await publishState().catch(() => {}); continue;
     }
     if (stopped.has(op.id)) { S.done[op.id] = { ...undone, ts: Date.now() }; save(); log('op cancelled', op.t, op.id); await publishState().catch(() => {}); continue; }
+    const key = crypto.createHash('sha256').update(JSON.stringify([op.to, op.cc, op.bcc, op.threadId, op.subject, op.body, (op.att || []).map((a) => a.name + a.size)])).digest('hex');
+    const twin = sentKeys.get(key);
+    if (!op.dry && twin && Math.abs((op.ts || 0) - twin.ts) < 60000 && !stopped.has(twin.id) && (running.has(twin.id) || (S.done[twin.id] || {}).ok)) { // the same message tapped twice: the first one is the one that goes out
+      S.done[op.id] = { ok: true, res: { twin: twin.id }, ts: Date.now() }; save(); log('op twin (not sent again)', op.t, op.id); continue;
+    }
+    sentKeys.set(key, { id: op.id, ts: op.ts || Date.now() });
     running.add(op.id); const seen = Date.now();
     sendQ = sendQ.then(() => runSend(op, seen)).catch((e) => { running.delete(op.id); log('send', String(e.message).slice(0, 100)); });
   }
