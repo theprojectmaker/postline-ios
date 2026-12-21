@@ -325,7 +325,7 @@ async function processOps() {
     if (stopped.has(op.id)) { S.done[op.id] = { ...undone, ts: Date.now() }; save(); log('op cancelled', op.t, op.id); await publishState().catch(() => {}); continue; }
     const key = crypto.createHash('sha256').update(JSON.stringify([op.to, op.cc, op.bcc, op.threadId, op.subject, op.body, (op.att || []).map((a) => a.name + a.size)])).digest('hex');
     const twin = sentKeys.get(key);
-    if (!op.dry && twin && Math.abs((op.ts || 0) - twin.ts) < 60000 && !stopped.has(twin.id) && (running.has(twin.id) || (S.done[twin.id] || {}).ok)) { // the same message tapped twice: the first one is the one that goes out
+    if (twin && Math.abs((op.ts || 0) - twin.ts) < 60000 && !stopped.has(twin.id) && (running.has(twin.id) || (S.done[twin.id] || {}).ok)) { // the same message tapped twice: the first one is the one that goes out
       S.done[op.id] = { ok: true, res: { twin: twin.id }, ts: Date.now() }; save(); log('op twin (not sent again)', op.t, op.id); continue;
     }
     sentKeys.set(key, { id: op.id, ts: op.ts || Date.now() });
